@@ -6,13 +6,22 @@ on:
       platform:
         description: 'Platform to build'
         required: true
-        default: 'all'
+        default: 'windows'
         type: choice
         options:
           - all
           - macos
           - windows
           - linux
+      windows_arch:
+        description: 'Windows architecture (ignored for macOS and Linux)'
+        type: choice
+        required: true
+        default: x64
+        options:
+          - x64
+          - arm64
+          - both
       publish_prerelease:
         description: 'Replace matching assets on the public pr-build prerelease'
         type: boolean
@@ -201,26 +210,16 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    if: |
-      (github.event_name == 'workflow_dispatch' && (github.event.inputs.platform == 'all' || github.event.inputs.platform == 'windows')) ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ${{ matrix.runner }}
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x64
-            runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            msvc_arch: x64
-            msvc_vsversion: "2022"
-          - arch: arm64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            msvc_arch: arm64
-            # The windows-11-arm image now ships VS 2026; leave vsversion empty so
-            # vswhere auto-discovers whatever MSVC the runner provides.
-            msvc_vsversion: ""
+        arch: >-
+          ${{ fromJSON(inputs.windows_arch == 'both' && '["x64","arm64"]' ||
+                      inputs.windows_arch == 'arm64' && '["arm64"]' || '["x64"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    env:
+      WINDOWS_TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
     steps:
       - name: Checkout repository
@@ -255,7 +254,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.WINDOWS_TARGET }}
 
       - name: Cache Rust dependencies
         uses: actions/cache@v4
@@ -297,8 +296,9 @@ jobs:
       - name: Setup MSVC build environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: ${{ matrix.msvc_arch }}
-          vsversion: ${{ matrix.msvc_vsversion }}
+          arch: ${{ matrix.arch }}
+          # Let vswhere discover the installed Visual Studio version on ARM.
+          vsversion: ${{ matrix.arch == 'x64' && '2022' || '' }}
 
       - name: Set MSI runtime prerequisite version
         shell: pwsh
@@ -321,7 +321,7 @@ jobs:
       - name: Clear cached Windows bundle artifacts
         shell: pwsh
         run: |
-          $bundleDir = "src-tauri/target/${{ matrix.target }}/release/bundle"
+          $bundleDir = "src-tauri/target/${{ env.WINDOWS_TARGET }}/release/bundle"
           if (Test-Path $bundleDir) {
             Remove-Item -Recurse -Force $bundleDir
           }
@@ -345,12 +345,12 @@ jobs:
         with:
           projectPath: .
           tauriScript: tauri
-          args: --verbose --target ${{ matrix.target }} --bundles msi --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          args: --verbose --target ${{ env.WINDOWS_TARGET }} --bundles msi --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Verify MSI runtime prerequisite
         shell: pwsh
         run: |
-          $msis = @(Get-ChildItem -Path "src-tauri/target/${{ matrix.target }}/release/bundle/msi" -Filter "*.msi" -File)
+          $msis = @(Get-ChildItem -Path "src-tauri/target/${{ env.WINDOWS_TARGET }}/release/bundle/msi" -Filter "*.msi" -File)
           if ($msis.Count -ne 1) { throw "Expected exactly one Windows MSI." }
           .\scripts\test_windows_msi_runtime.ps1 -MsiPath $msis[0].FullName
 
@@ -358,7 +358,7 @@ jobs:
         shell: pwsh
         run: |
           $suffix = "pr-${{ github.event.pull_request.number || github.run_number }}"
-          $msi = Get-ChildItem -Path "src-tauri/target/${{ matrix.target }}/release/bundle/msi" -Filter "*.msi" -File | Select-Object -First 1
+          $msi = Get-ChildItem -Path "src-tauri/target/${{ env.WINDOWS_TARGET }}/release/bundle/msi" -Filter "*.msi" -File | Select-Object -First 1
           if (-not $msi) {
             throw "Could not find generated MSI file."
           }
@@ -377,8 +377,8 @@ jobs:
         with:
           name: lap-pr-windows-${{ matrix.arch }}-${{ github.event.pull_request.number || github.run_number }}
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
-            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi.sig
+            src-tauri/target/${{ env.WINDOWS_TARGET }}/release/bundle/msi/*.msi
+            src-tauri/target/${{ env.WINDOWS_TARGET }}/release/bundle/msi/*.msi.sig
           if-no-files-found: error
  
   build-linux:
@@ -569,6 +569,11 @@ jobs:
 
           gh release view "$TAG" -R "$GH_REPO" --json assets --jq '.assets[].name' | while IFS= read -r asset; do
             [ -n "$asset" ] || continue
+            # Keep the other architecture's MSI and signature on partial builds.
+            case "${asset,,}" in
+              *_x64_*.msi|*_x64_*.msi.sig) find release-files -iname '*_x64_*.msi' -print -quit | grep -q . || continue ;;
+              *_arm64_*.msi|*_arm64_*.msi.sig) find release-files -iname '*_arm64_*.msi' -print -quit | grep -q . || continue ;;
+            esac
             ext=".${asset##*.}"
             for e in "${rebuilt_exts[@]}"; do
               if [ "${ext,,}" = "${e,,}" ]; then
