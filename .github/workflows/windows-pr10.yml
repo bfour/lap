@@ -1,5 +1,6 @@
 name: Windows x64 MSI for PR 10
 on:
+  workflow_dispatch:
   push:
     branches: ['build/windows-pr10-a1009b7']
 permissions:
@@ -161,6 +162,7 @@ jobs:
           $newMsiName = "{0}-{1}{2}" -f [System.IO.Path]::GetFileNameWithoutExtension($msi.Name), $suffix, $msi.Extension
           $newMsiPath = Join-Path $msi.DirectoryName $newMsiName
           Move-Item -Path $msi.FullName -Destination $newMsiPath -Force
+          Get-FileHash -Algorithm SHA256 $newMsiPath | Format-List
 
           $sigPath = "$($msi.FullName).sig"
           if (Test-Path $sigPath) {
