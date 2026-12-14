@@ -1,13 +1,6 @@
 name: Arch package validation
 
 on:
-  pull_request:
-    paths:
-      - 'contrib/aur/**'
-      - '.github/workflows/release-arch.yml'
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:

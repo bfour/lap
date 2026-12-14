@@ -11,8 +11,6 @@ on:
         description: 'Pinned to PR 10 commit a1009b7'
         type: string
         required: false
-  push:
-    branches: ['build/windows-pr10-a1009b7']
 permissions:
   contents: read
 

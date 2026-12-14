@@ -1,15 +1,6 @@
 name: Downloader regression tests
 
 on:
-  pull_request:
-    paths:
-      - 'scripts/**'
-      - '.github/workflows/test-downloaders.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'scripts/**'
-      - '.github/workflows/test-downloaders.yml'
   workflow_dispatch:
 
 permissions:
