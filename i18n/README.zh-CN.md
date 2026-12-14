@@ -12,7 +12,7 @@
   </p>
 </div>
 
-[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | 中文简体 | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | 中文简体 | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 Lap 是一款免费、开源、本地优先的照片管理工具，支持 macOS、Windows 和 Linux。直接浏览和整理现有照片文件夹，使用本地 AI 搜索，无需云端账号或订阅即可管理大型媒体库。
 
@@ -20,9 +20,13 @@ Lap 是一款免费、开源、本地优先的照片管理工具，支持 macOS�
   <p><strong><a href="https://julyx10.github.io/lap/">官方网站</a> | <a href="https://julyx10.github.io/lap/demos/lap/index.html">演示</a></strong></p>
 </div>
 
+> [!IMPORTANT]
+> Lap 目前唯一的官方网站是 [julyx10.github.io/lap](https://julyx10.github.io/lap/)。
+> `lapphotos.com` 并非官方网站，与 Lap 项目无关，也未获得本项目的授权或认可。
+
 ## 下载 Lap
 
-打开 [最新版本发布页面](https://github.com/julyx10/lap/releases/latest)，下载匹配你系统的文件：
+请尽可能直接从 [GitHub Releases](https://github.com/julyx10/lap/releases) 下载 Lap，而非第三方网站。
 
 | 平台 | 安装包 | 备注 |
 | :-- | :-- | :-- |
@@ -44,7 +48,7 @@ brew install --cask lap
 <p align="center">
   <img src="../docs/public/screenshots/lap_library.png" alt="Lap 本地照片资料库" width="900">
   <img src="../docs/public/screenshots/lap_map_view.png" alt="Lap 地图视图" width="900">
-  <img src="../docs/public/screenshots/lap_preview.png" alt="Lap 照片预览" width="900">
+  <img src="../docs/public/screenshots/lap_compare.png" alt="Lap 带直方图的照片对比" width="900">
 </p>
 
 ## 为什么选择 Lap

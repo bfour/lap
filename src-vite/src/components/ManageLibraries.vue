@@ -1,8 +1,7 @@
 <template>
-  <ModalDialog 
-    :title="$t('msgbox.manage_libraries.title')" 
-    :width="600"
-    :height="400"
+  <ModalDialog class="w-150 h-120" :inert="isSwitchingLibrary"
+    :title="t('msgbox.manage_libraries.title')"
+    :subtitle="t('msgbox.manage_libraries.description')"
     position-key="manage-libraries"
     @cancel="clickCancel"
   >
@@ -17,14 +16,17 @@
         {{ $t('msgbox.manage_libraries.add_new') }}
       </button>
     </template>
-    <div class="flex flex-col flex-1 min-h-0 border border-base-content/5 bg-base-300/30 shadow-sm rounded-box overflow-hidden relative">
-      <div class="flex items-center px-2 py-2 shrink-0 select-none">
-        <span class="flex-1 sidebar-panel-header-title text-base-content/30">{{ $t('msgbox.manage_libraries.libraries') }} ({{ libraries.length }})</span>
-      </div>
-
+    <div class="m-1 flex flex-col flex-1 min-h-0 border border-base-content/5 bg-base-300/30 rounded-box overflow-hidden relative">
       <!-- Anchor the fallback drag preview to the viewport, independently of the scroll offset. -->
       <div class="flex flex-1 min-h-0 transform-gpu overflow-hidden">
-        <div class="flex-1 min-h-0 overflow-x-hidden overflow-y-auto select-none">
+        <div class="flex-1 min-h-0 overflow-x-hidden overflow-y-auto">
+          <div class="sticky top-0 z-20 grid h-8 grid-cols-[1rem_minmax(0,1fr)_5rem_5rem_1rem] items-center gap-2 border-b border-base-content/5 bg-base-300 px-3 text-xs text-base-content/70">
+            <span></span>
+            <span>{{ $t('msgbox.manage_libraries.libraries') }} ({{ libraries.length.toLocaleString() }})</span>
+            <span class="text-right">{{ $t('msgbox.manage_libraries.items') }}</span>
+            <span class="text-right">{{ $t('msgbox.manage_libraries.size') }}</span>
+            <span></span>
+          </div>
           <VueDraggable
             v-model="libraries"
             class="p-1"
@@ -38,32 +40,35 @@
             :revertOnSpill="true"
             :bubble-scroll="false"
             :disabled="showAddInput || isRenaming"
-            @end="onDragEnd"
+            @end="setReorderDragging(false); onDragEnd($event)"
+            @start="setReorderDragging(true)"
           >
           <div
             v-for="lib in libraries"
             :key="lib.id"
             :ref="(el) => setLibraryItemRef(el, lib.id)"
-            class="flex items-center px-1 h-12 rounded-box group transition-[background-color,color,opacity] duration-200 ease-in-out"
+            class="group grid h-12 grid-cols-[1rem_minmax(0,1fr)_5rem_5rem_1rem] items-center gap-2 rounded-box px-2 transition-[background-color,color,opacity] duration-200 ease-in-out"
             :class="[
               selectedLibraryId === lib.id
                 ? 'text-base-content bg-base-100 hover:bg-base-100 selected-item'
-                : 'text-base-content/70 hover:bg-base-100/30',
+                : 'text-base-content/70 hover:bg-base-100/30 hover:text-base-content',
               showAddInput || (isRenaming && editingId !== lib.id) ? 'opacity-50' : 'cursor-pointer',
             ]"
             @click="selectLibrary(lib)"
           >
-            <div class="flex w-4 shrink-0 items-center">
+            <div class="flex w-4 shrink-0 items-center justify-center">
               <IconDragHandle
                 v-if="!showAddInput && !isRenaming"
-                class="drag-handle size-4 cursor-grab text-base-content/30"
-                :class="selectedLibraryId !== lib.id && 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto'"
+                class="drag-handle size-4 cursor-ns-resize text-base-content/30"
+                :class="selectedLibraryId === lib.id
+                  ? 'w-6 shrink-0 opacity-100'
+                  : 'w-6 shrink-0 opacity-0 transition-all duration-200 delay-200 group-hover:opacity-100'"
                 aria-hidden="true"
               />
             </div>
 
             <!-- Name & Info -->
-            <div class="h-full p-1 min-w-0 flex-1 flex flex-col justify-center">
+            <div class="h-full min-w-0 flex-1 flex flex-col justify-center">
               <div class="flex items-center gap-2">
                 <input
                   v-if="editingId === lib.id"
@@ -77,12 +82,8 @@
                   @keydown.esc.stop="cancelRename"
                   @click.stop
                 />
-                <div v-else class="min-w-0 flex items-center">
-                  <IconPhotoAll
-                    class="w-4 h-4 mr-2 shrink-0"
-                    :class="lib.id === currentLibraryId ? 'text-primary' : lib.hidden ? 'text-base-content/30' : 'text-base-content/70'"
-                  />
-                  <span class="truncate"
+                <div v-else class="min-w-0 flex items-center gap-2">
+                  <span class="truncate text-base font-normal"
                     :class="{
                       'text-primary': lib.id === currentLibraryId,
                       'text-base-content/30': lib.hidden,
@@ -90,61 +91,54 @@
                   >
                     {{ lib.name }}
                   </span>
-                  <span v-if="lib.id === 'default'" class="ml-2 shrink-0 rounded-box border border-base-content/5 px-1.5 text-[10px] font-bold uppercase tracking-wide text-base-content/30">{{ $t('msgbox.manage_libraries.default') }}</span>
-                  <span v-if="lib.hidden" class="ml-2 shrink-0 rounded-box border border-base-content/5 px-1.5 text-[10px] font-bold uppercase tracking-wide text-base-content/30">{{ $t('msgbox.manage_libraries.hidden') }}</span>
+                  <span v-if="lib.id === 'default'" class="badge badge-ghost badge-sm text-base-content/70">{{ $t('msgbox.manage_libraries.default') }}</span>
+                  <span v-if="lib.hidden" class="badge badge-ghost badge-sm text-base-content/30">{{ $t('msgbox.manage_libraries.hidden') }}</span>
                 </div>
               </div>
             </div>
 
-            <!-- Right side: stats (always visible) + context menu (on hover/select) -->
-            <div class="ml-auto flex flex-row items-center gap-1 shrink-0 text-base-content/30">
-              <div class="text-right text-xs flex flex-col justify-center gap-0.5 max-w-48">
-                <template v-if="libraryStats[lib.id]">
-                  <span class="truncate leading-4">
-                    {{ $t('statusbar.files_summary', { count: libraryStats[lib.id].fileCount.toLocaleString(), size: formatFileSize(libraryStats[lib.id].totalSize) }) }}
-                  </span>
-                  <span v-if="libraryStats[lib.id].thumbCacheSize > 0" class="truncate leading-4">
-                    {{ $t('msgbox.manage_libraries.cache_size', { size: formatFileSize(libraryStats[lib.id].thumbCacheSize) }) }}
-                  </span>
-                </template>
-                <span v-else-if="libraryStatsLoading[lib.id]" class="truncate leading-4">
-                  {{ $t('msgbox.manage_libraries.calculating_stats') }}
-                </span>
-                <span v-else-if="libraryStatsError[lib.id]" class="truncate leading-4">
-                  {{ $t('msgbox.manage_libraries.unable_to_load') }}
-                </span>
-              </div>
-              <div
-                :class="selectedLibraryId === lib.id
-                  ? 'w-6 shrink-0 opacity-100'
-                  : 'w-6 shrink-0 opacity-0 translate-x-2 transition-all duration-200 delay-200 group-hover:opacity-100 group-hover:translate-x-0'"
-                @click.stop
-              >
-                <ContextMenu
-                  :iconMenu="IconMore"
-                  :menuItems="libraryMenuItems(lib)"
-                  :smallIcon="true"
-                  :disabled="showAddInput || isRenaming"
-                />
-              </div>
+            <div class="text-right text-xs font-normal tabular-nums">
+              <template v-if="libraryStats[lib.id]">{{ libraryStats[lib.id].fileCount.toLocaleString() }}</template>
+              <span v-else :title="libraryStatsTitle(lib.id)">—</span>
+            </div>
+            <div class="text-right text-xs font-normal tabular-nums">
+              <template v-if="libraryStats[lib.id]">{{ formatFileSize(libraryStats[lib.id].totalSize) }}</template>
+              <span v-else :title="libraryStatsTitle(lib.id)">—</span>
+            </div>
+            <div
+              class="flex w-4 shrink-0 justify-end"
+              :class="selectedLibraryId === lib.id
+                ? 'opacity-100'
+                : 'opacity-0 transition-all duration-200 delay-200 group-hover:opacity-100'"
+              @click.stop
+            >
+              <ContextMenu
+                :iconMenu="IconMore"
+                :menuItems="libraryMenuItems(lib)"
+                :smallIcon="true"
+                :disabled="showAddInput || isRenaming"
+              />
             </div>
             </div>
           </VueDraggable>
 
-          <div v-if="showAddInput" class="flex items-center h-12 px-2 gap-2">
-            <div class="w-4 shrink-0"></div>
-            <input
-              ref="addInputRef"
-              v-model="newLibraryName"
-              type="text"
-              class="input input-sm flex-1 min-w-0"
-              maxlength="64"
-              :placeholder="$t('msgbox.manage_libraries.placeholder')"
-              :disabled="isAddingLibrary"
-              @blur="onAddInputBlur"
-              @keydown.enter.prevent="doAddLibrary"
-              @keydown.esc.stop="cancelAddLibrary"
-            />
+          <div v-if="showAddInput" class="grid h-12 grid-cols-[1rem_minmax(0,1fr)_5rem_5rem_1rem] items-center gap-2 px-3">
+            <div class="col-span-2 flex min-w-0 items-center gap-2">
+              <div class="w-4 shrink-0"></div>
+              <input
+                ref="addInputRef"
+                v-model="newLibraryName"
+                type="text"
+                class="input input-sm min-w-0 flex-1"
+                maxlength="64"
+                :placeholder="$t('msgbox.manage_libraries.placeholder')"
+                :disabled="isAddingLibrary"
+                @blur="onAddInputBlur"
+                @keydown.enter.prevent="doAddLibrary"
+                @keydown.esc.stop="cancelAddLibrary"
+              />
+            </div>
+            <div class="col-span-3"></div>
           </div>
         </div>
       </div>
@@ -154,19 +148,10 @@
       {{ inputErrorMessage }}
     </div>
 
-    <div class="flex justify-end items-center gap-2 shrink-0 pt-2 min-h-[56px]">
-      <button
-        type="button"
-        class="t-button-default"
-        @click="clickCancel"
-      >
-        {{ $t('msgbox.close') }}
-      </button>
-      <button
-        class="t-button-primary"
-        :disabled="showAddInput || isRenaming"
-        @click="clickOk"
-      >
+    <div class="px-1 flex justify-end items-center shrink-0 pt-2 min-h-14">
+      <button type="button" class="t-button-primary shrink-0"
+        :disabled="!selectedLibraryId || selectedLibraryId === currentLibraryId || showAddInput || isRenaming || isAddingLibrary || isSwitchingLibrary"
+        @click="switchToSelectedLibrary">
         {{ $t('msgbox.manage_libraries.switch_to') }}
       </button>
     </div>
@@ -202,20 +187,21 @@ import {
   getLibraryInfo,
   switchLibrary,
 } from '@/common/api';
-import { isValidFileName, formatFileSize } from '@/common/utils';
+import { useReorderCursor, isValidFileName, formatFileSize } from '@/common/utils';
 import ModalDialog from '@/components/ModalDialog.vue';
 import MessageBox from '@/components/MessageBox.vue';
 import ContextMenu from '@/components/ContextMenu.vue';
 import {
   IconDragHandle,
   IconRename,
-  IconTrash,
+  IconRemove,
   IconHide,
   IconUnhide,
   IconAdd,
-  IconPhotoAll,
   IconMore,
 } from '@/common/icons';
+
+const setReorderDragging = useReorderCursor();
 
 const props = defineProps({
   isNewLibrary: { type: Boolean, default: false },
@@ -238,6 +224,12 @@ const libraryStats = ref<Record<string, any>>({});
 const libraryStatsLoading = ref<Record<string, boolean>>({});
 const libraryStatsError = ref<Record<string, boolean>>({});
 const isAddingLibrary = ref(false);
+const isSwitchingLibrary = ref(false);
+const libraryStatsTitle = (id: string) => {
+  if (libraryStatsError.value[id]) return t('msgbox.manage_libraries.unable_to_load');
+  if (libraryStatsLoading.value[id]) return t('msgbox.manage_libraries.calculating_stats');
+  return '';
+};
 const selectedLibraryId = ref('');
 let statsLoadToken = 0;
 
@@ -295,34 +287,15 @@ const onKeyDown = (e: KeyboardEvent) => {
       clickCancel();
     }
   }
-
-  if (e.key === 'Enter') {
-    // Keep Enter as the dialog confirm shortcut when the user is not
-    // actively typing into an editable field inside the modal.
-    if (showDeleteConfirm.value) return;
-
-    const target = e.target as HTMLElement | null;
-    if (!target) return;
-
-    const tagName = target.tagName.toLowerCase();
-    const isEditable =
-      tagName === 'input' ||
-      tagName === 'textarea' ||
-      tagName === 'select' ||
-      target.isContentEditable;
-
-    if (isEditable || target.closest('button')) return;
-
-    e.preventDefault();
-    clickOk();
-  }
 };
 
 onMounted(async () => {
   uiStore.pushInputHandler('ManageLibraries');
   window.addEventListener('keydown', onKeyDown);
   await loadLibraries();
-  
+  selectedLibraryId.value = currentLibraryId.value;
+  await focusLibrary(currentLibraryId.value);
+
   // If invoked as "New Library", show add input immediately
   if (props.isNewLibrary) {
     startAddLibrary();
@@ -330,6 +303,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  statsLoadToken++;
   uiStore.removeInputHandler('ManageLibraries');
   window.removeEventListener('keydown', onKeyDown);
 });
@@ -368,7 +342,7 @@ const loadLibraryStats = async (libs: any[]) => {
   const loadToken = ++statsLoadToken;
 
   libs.forEach((lib) => {
-    if (libraryStats.value[lib.id] || libraryStatsLoading.value[lib.id]) return;
+    if (libraryStats.value[lib.id]) return;
 
     libraryStatsLoading.value = {
       ...libraryStatsLoading.value,
@@ -559,22 +533,24 @@ const doDeleteLibrary = async () => {
   }
 };
 
-const clickOk = async () => {
-  if (selectedLibraryId.value && selectedLibraryId.value !== currentLibraryId.value) {
-    try {
-      await switchLibrary(selectedLibraryId.value);
-      emit('ok', { type: 'switch', id: selectedLibraryId.value });
-      return;
-    } catch (error) {
-      console.error(error);
-      return;
-    }
+const switchToSelectedLibrary = async () => {
+  const id = selectedLibraryId.value;
+  if (!id || id === currentLibraryId.value || showAddInput.value || isRenaming.value
+    || isAddingLibrary.value || isSwitchingLibrary.value || showDeleteConfirm.value) return;
+  isSwitchingLibrary.value = true;
+  inputErrorMessage.value = '';
+  try {
+    await switchLibrary(id);
+    emit('ok', { type: 'switch', id });
+  } catch (error) {
+    inputErrorMessage.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    isSwitchingLibrary.value = false;
   }
-  emit('cancel');
 };
 
 const clickCancel = () => {
-  emit('cancel');
+  if (!isSwitchingLibrary.value) emit('cancel');
 };
 
 // Context menu items for a library row. Mirrors the CollectionTray / Tag
@@ -600,7 +576,7 @@ const libraryMenuItems = (lib: any) => {
     { label: '-', action: null },
     {
       label: t('msgbox.manage_libraries.remove'),
-      icon: IconTrash,
+      icon: IconRemove,
       disabled: isDefault,
       action: () => confirmDelete(lib),
     },

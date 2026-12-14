@@ -30,6 +30,18 @@ export function handleVideoPlaybackShortcut(
   if (!event.repeat) performAction();
 }
 
+export function handleVideoSeekShortcut(event: KeyboardEvent, platform: ShortcutPlatform, seek: (direction: -1 | 1) => void, overrides?: ShortcutOverrides) {
+  if (event.defaultPrevented) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+  const direction = matchesShortcut('view.seekBackward', event, platform, overrides) ? -1
+    : matchesShortcut('view.seekForward', event, platform, overrides) ? 1 : 0;
+  if (!direction) return;
+  event.preventDefault();
+  event.stopPropagation();
+  seek(direction);
+}
+
 export interface VideoPrepareResult {
   url: string;
   action: string;

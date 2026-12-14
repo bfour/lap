@@ -1,26 +1,24 @@
 <template>
   <div class="w-full h-full rounded-box bg-base-200 flex flex-col overflow-hidden">
-    <div class="my-2 px-2 flex items-center w-full shrink-0">
-      <div class="min-w-0 pl-1">
-        <span class="text-sm font-semibold text-primary/70">
-          {{ $t('info_panel.select_title') }}
-        </span>
-      </div>
-      <span class="ml-auto min-w-0 truncate pl-2 text-xs text-base-content/70" :title="selectionSummaryText" aria-live="polite">
-        {{ selectionSummaryText }}
-      </span>
-      <div class="ml-1 flex shrink-0 items-center gap-1">
+    <PanelHeader card :title="$t('info_panel.bulk_actions')">
+      <template #actions>
         <TButton
           :icon="IconClose"
           :tooltip="$t('msgbox.close')"
           :buttonSize="'small'"
           @click.stop="$emit('close')"
         />
-      </div>
-    </div>
+      </template>
+    </PanelHeader>
 
-    <div class="mb-2 px-2 flex-1 overflow-y-auto overflow-x-hidden flex flex-col">
-      <div class="border-t border-base-content/5 px-1 py-3 space-y-3">
+    <div class="mb-2 px-2 flex-1 overflow-y-auto overflow-x-hidden flex flex-col scroll-fade-bottom">
+      <section class="ui-section">
+        <div class="ui-section-header">
+          <span>{{ $t('info_panel.selected_items') }}</span>
+          <span class="ml-auto text-xs text-base-content/70" :title="selectionSummaryText" aria-live="polite">
+            {{ selectionSummaryText }}
+          </span>
+        </div>
         <div class="flex flex-wrap items-center gap-1">
           <PanelActionButton
             :icon="IconSelectAll"
@@ -45,7 +43,7 @@
         </div>
         <div
           ref="thumbnailArea"
-          class="min-h-20 flex items-center justify-center overflow-hidden"
+          class="min-h-20 flex items-center justify-center overflow-hidden rounded-box border border-base-content/10 bg-base-100/30 p-1"
         >
           <template v-if="selectedFiles.length > 0">
             <div class="grid gap-1.5 w-full"
@@ -53,8 +51,12 @@
               <div
                 v-for="file in visibleSelectedFiles"
                 :key="file.id"
-                class="group/thumb relative h-20 min-w-0 overflow-hidden rounded-box border border-base-content/5"
+                class="group/thumb relative h-20 min-w-0 cursor-pointer overflow-hidden rounded-box border"
+                :class="Number(file.id) === activeFileId
+                  ? 'border-primary ring-2 ring-primary ring-inset'
+                  : 'border-base-content/5'"
                 :title="file.name || file.file_path"
+                :aria-current="Number(file.id) === activeFileId ? 'true' : undefined"
                 @click="$emit('focusFile', file.id)"
               >
                 <img
@@ -78,24 +80,24 @@
               </div>
               <div
                 v-if="hiddenSelectedCount > 0"
-                class="flex h-20 min-w-0 items-center justify-center rounded-box border border-dashed border-base-content/20 bg-base-100/50 text-xs font-semibold text-base-content/70"
+                class="flex h-20 min-w-0 items-center justify-center rounded-box border border-dashed border-base-content/20 bg-base-100/50 text-xs font-medium text-base-content/70"
                 :title="$t('toolbar.filter.select_count', { count: selectedCount.toLocaleString() })"
               >
                 +{{ hiddenSelectedCount }}
               </div>
             </div>
           </template>
-          <span v-else class="text-sm text-base-content/30 select-none">
+          <span v-else class="flex h-20 w-full items-center justify-center text-sm text-base-content/50 select-none">
             {{ $t('info_panel.select_hint') }}
           </span>
         </div>
 
-      </div>
+      </section>
 
       <!-- Organize -->
-      <div class="border-t border-base-content/5 px-1 py-4 space-y-3">
-        <div class="text-[10px] uppercase tracking-widest font-bold text-base-content/30">
-          {{ $t('info_panel.organize') }}
+      <section class="ui-section">
+        <div class="ui-section-header">
+          <h2 >{{ $t('info_panel.organize') }}</h2>
         </div>
         <FavoriteRatingControl
           :favorite="multiSelectFavorite"
@@ -104,7 +106,7 @@
           :disabled="selectedCount === 0"
           :favorite-label="$t('info_panel.favorite_all')"
           :unfavorite-label="$t('info_panel.unfavorite_all')"
-          label-class="text-base-content/30"
+          label-class="text-base-content/50"
           inactive-rating-class="text-base-content/70"
           @favorite="(favorite) => $emit(favorite ? 'favoriteAll' : 'unfavoriteAll')"
           @rating="(rating) => $emit('setRatingAll', rating)"
@@ -125,13 +127,27 @@
           >
             {{ $t('menu.meta.collection') }}
           </PanelActionButton>
+          <PanelActionButton
+            :icon="IconCalendar"
+            :disabled="selectedCount === 0"
+            @click="$emit('editTakenDate')"
+          >
+            {{ $t('file_info.edit_taken_at') }}
+          </PanelActionButton>
+          <PanelActionButton
+            :icon="IconLocation"
+            :disabled="selectedCount === 0"
+            @click="$emit('editLocation')"
+          >
+            {{ $t('file_info.edit_location') }}
+          </PanelActionButton>
         </div>
-      </div>
+      </section>
 
       <!-- file actions -->
-      <div class="border-t border-base-content/5 px-1 py-4 space-y-3">
-        <div class="text-[10px] uppercase tracking-widest font-bold text-base-content/30">
-          {{ $t('info_panel.file_actions') }}
+      <section class="ui-section">
+        <div class="ui-section-header">
+          <h2 >{{ $t('info_panel.file_actions') }}</h2>
         </div>
         <div class="flex flex-wrap items-center gap-1">
           <PanelActionButton
@@ -149,13 +165,14 @@
             {{ $t('menu.file.copy') }}
           </PanelActionButton>
           <PanelActionButton
-            :icon="IconFileArrowRight"
+            :icon="IconMoveTo"
             :disabled="selectedCount === 0 || originalsUnavailable"
             @click="$emit('moveWithinLibrary')"
           >
             {{ $t('menu.file.move_within_library') }}
           </PanelActionButton>
           <PanelActionButton
+            :icon="IconFolderMoveTo"
             :disabled="selectedCount === 0 || originalsUnavailable"
             @click="$emit('moveToFolder')"
           >
@@ -176,13 +193,12 @@
             {{ $t(config.settings.fileDeleteBehavior === 'permanent' ? 'menu.file.delete' : 'msgbox.move_to_trash.title') }}
           </PanelActionButton>
         </div>
-
-      </div>
+      </section>
 
       <!-- more actions mirrored from the multi-select context menu -->
-      <div v-if="visibleMoreActions.length > 0 || querySource === 'collection'" class="border-t border-base-content/5 px-1 py-4 space-y-3">
-        <div class="text-[10px] uppercase tracking-widest font-bold text-base-content/30">
-          {{ $t('info_panel.more_actions') }}
+      <section v-if="visibleMoreActions.length > 0 || querySource === 'collection'" class="ui-section">
+        <div class="ui-section-header">
+          <h2 >{{ $t('info_panel.more_actions') }}</h2>
         </div>
         <div class="flex flex-wrap items-center gap-1">
           <PanelActionButton
@@ -203,12 +219,13 @@
             {{ $t('menu.file.remove_from_collection') }}
           </PanelActionButton>
         </div>
-      </div>
+      </section>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import PanelHeader from '@/components/PanelHeader.vue';
 import { config } from '@/common/config';
 import { computed, ref, watch, onMounted, onBeforeUnmount, type CSSProperties } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -218,11 +235,14 @@ import {
   IconDeselect,
   IconClose,
   IconCopy,
-  IconFileArrowRight,
+  IconMoveTo,
+  IconFolderMoveTo,
   IconTag,
   IconTrash,
   IconRename,
   IconCollection,
+  IconCalendar,
+  IconLocation,
 } from '@/common/icons';
 import TButton from '@/components/TButton.vue';
 import FavoriteRatingControl from '@/components/FavoriteRatingControl.vue';
@@ -240,6 +260,10 @@ const props = defineProps({
   clipboardUnavailable: { type: Boolean, default: false },
   originalsUnavailable: { type: Boolean, default: false },
   selectedCount: {
+    type: Number,
+    default: 0,
+  },
+  activeFileId: {
     type: Number,
     default: 0,
   },
@@ -274,6 +298,8 @@ const emit = defineEmits([
   'setCullingAll',
   'tagAll',
   'addToCollection',
+  'editTakenDate',
+  'editLocation',
   'copyToClipboard',
   'removeFromCollection',
   'unselectFile',

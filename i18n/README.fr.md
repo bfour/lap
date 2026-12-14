@@ -12,7 +12,7 @@
   </p>
 </div>
 
-[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | Français | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | Français | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 Lap est un gestionnaire de photos gratuit, open source et privilégiant le stockage local pour macOS, Windows et Linux. Organisez vos dossiers existants, recherchez avec une IA locale et gérez de grandes photothèques sans compte cloud ni abonnement.
 
@@ -20,9 +20,13 @@ Lap est un gestionnaire de photos gratuit, open source et privilégiant le stock
   <p><strong><a href="https://julyx10.github.io/lap/">SITE OFFICIEL</a> | <a href="https://julyx10.github.io/lap/demos/lap/index.html">DÉMO</a></strong></p>
 </div>
 
+> [!IMPORTANT]
+> Le seul site officiel de Lap est actuellement [julyx10.github.io/lap](https://julyx10.github.io/lap/).
+> `lapphotos.com` n’est pas un site officiel, n’a aucun lien avec le projet Lap et n’est ni autorisé ni approuvé par le projet.
+
 ## Télécharger Lap
 
-Ouvrez la [page des dernières versions](https://github.com/julyx10/lap/releases/latest), puis téléchargez le fichier correspondant à votre système :
+Dans la mesure du possible, téléchargez Lap directement depuis [GitHub Releases](https://github.com/julyx10/lap/releases), plutôt que depuis des sites tiers.
 
 | Plateforme | Paquet | Remarque |
 | :-- | :-- | :-- |
@@ -44,7 +48,7 @@ Installation via le tap `julyx10/lap` ? Consultez les [instructions de migration
 <p align="center">
   <img src="../docs/public/screenshots/lap_library.png" alt="Gestionnaire de photothèque locale Lap" width="900">
   <img src="../docs/public/screenshots/lap_map_view.png" alt="Vue carte de Lap" width="900">
-  <img src="../docs/public/screenshots/lap_preview.png" alt="Aperçu d’une photo dans Lap" width="900">
+  <img src="../docs/public/screenshots/lap_compare.png" alt="Comparaison de photos avec histogrammes dans Lap" width="900">
 </p>
 
 ## Pourquoi Lap

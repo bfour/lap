@@ -12,7 +12,7 @@
   </p>
 </div>
 
-[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | 한국어
+[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | 한국어
 
 Lap은 macOS, Windows, Linux용 무료 오픈 소스 로컬 우선 사진 관리 앱입니다. 기존 폴더를 정리하고 기기 내 AI로 검색하며 클라우드 계정이나 구독 없이 대규모 라이브러리를 관리하세요.
 
@@ -20,9 +20,13 @@ Lap은 macOS, Windows, Linux용 무료 오픈 소스 로컬 우선 사진 관리
   <p><strong><a href="https://julyx10.github.io/lap/">공식 웹사이트</a> | <a href="https://julyx10.github.io/lap/demos/lap/index.html">데모</a></strong></p>
 </div>
 
+> [!IMPORTANT]
+> 현재 Lap의 유일한 공식 웹사이트는 [julyx10.github.io/lap](https://julyx10.github.io/lap/)입니다.
+> `lapphotos.com`은 공식 웹사이트가 아니며, Lap 프로젝트와 관련이 없고 프로젝트의 승인이나 지지를 받지 않았습니다.
+
 ## Lap 다운로드
 
-[최신 릴리스 페이지](https://github.com/julyx10/lap/releases/latest)를 열고, 시스템에 맞는 파일을 다운로드하세요.
+가능하면 타사 웹사이트 대신 [GitHub Releases](https://github.com/julyx10/lap/releases)에서 직접 Lap을 다운로드하세요.
 
 | 플랫폼 | 패키지 | 비고 |
 | :-- | :-- | :-- |
@@ -44,7 +48,7 @@ brew install --cask lap
 <p align="center">
   <img src="../docs/public/screenshots/lap_library.png" alt="Lap 로컬 사진 라이브러리 관리" width="900">
   <img src="../docs/public/screenshots/lap_map_view.png" alt="Lap 지도 보기" width="900">
-  <img src="../docs/public/screenshots/lap_preview.png" alt="Lap 사진 미리보기" width="900">
+  <img src="../docs/public/screenshots/lap_compare.png" alt="Lap 히스토그램을 포함한 사진 비교" width="900">
 </p>
 
 ## 왜 Lap인가요?

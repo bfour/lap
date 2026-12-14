@@ -240,7 +240,208 @@ pub struct AlbumDisplayOrder {
     pub display_order: i64,
 }
 
+pub(crate) struct RelinkCatalog {
+    pub files: u64,
+    pub folders: u64,
+    pub size: u64,
+    pub unmatched: u64,
+    pub entries: HashMap<PathBuf, Vec<u64>>,
+}
+
 impl Album {
+    // Relinking changes catalog paths only. Disk files and catalog identities stay intact.
+    pub(crate) fn relink_locations(
+        conn: &Connection,
+        album_id: i64,
+        expected_path: &str,
+    ) -> Result<Vec<String>, String> {
+        let current: String = conn
+            .query_row("SELECT path FROM albums WHERE id=?1", [album_id], |r| {
+                r.get(0)
+            })
+            .map_err(|_| "album.relink.errors.catalog")?;
+        if current != expected_path {
+            return Err("album.relink.errors.changed".into());
+        }
+        let mut stmt = conn
+            .prepare("SELECT path FROM albums WHERE id!=?1 ORDER BY id")
+            .map_err(|_| "album.relink.errors.catalog")?;
+        let paths = stmt
+            .query_map([album_id], |r| r.get(0))
+            .map_err(|_| "album.relink.errors.catalog")?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|_| "album.relink.errors.catalog")?;
+        Ok(paths)
+    }
+
+    // Persist across restarts: ordinary browsing must not discard missing Relink records.
+    pub(crate) fn relink_is_protected(album_id: i64) -> Result<bool, String> {
+        let conn = open_conn()?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='album_relink_protection')",
+            [], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !exists {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM album_relink_protection WHERE album_id=?1)",
+            [album_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn clear_relink_protection(album_id: i64) -> Result<(), String> {
+        if Self::relink_is_protected(album_id)? {
+            open_conn()?
+                .execute(
+                    "DELETE FROM album_relink_protection WHERE album_id=?1",
+                    [album_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn relink_catalog(
+        conn: &Connection,
+        album_id: i64,
+        expected_path: &str,
+        include_entries: bool,
+    ) -> Result<RelinkCatalog, String> {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|_| "album.relink.errors.catalog")?;
+        let current: String = tx
+            .query_row("SELECT path FROM albums WHERE id=?1", [album_id], |r| {
+                r.get(0)
+            })
+            .map_err(|_| "album.relink.errors.catalog")?;
+        if current != expected_path {
+            return Err("album.relink.errors.changed".into());
+        }
+        let folders = tx
+            .query_row(
+                "SELECT COUNT(*) FROM afolders WHERE album_id=?1",
+                [album_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "album.relink.errors.catalog")?;
+        let mut catalog = RelinkCatalog {
+            files: 0,
+            folders,
+            size: 0,
+            unmatched: 0,
+            entries: HashMap::new(),
+        };
+        if !include_entries {
+            let (files, size) = tx.query_row("SELECT COUNT(*),COALESCE(SUM(a.size),0) FROM afiles a JOIN afolders f ON f.id=a.folder_id WHERE f.album_id=?1", [album_id], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|_| "album.relink.errors.catalog")?;
+            catalog.files = files;
+            catalog.size = size;
+            tx.commit().map_err(|_| "album.relink.errors.catalog")?;
+            return Ok(catalog);
+        }
+        let mut stmt = tx.prepare("SELECT f.path,a.name,a.size FROM afiles a JOIN afolders f ON f.id=a.folder_id WHERE f.album_id=?1").map_err(|_| "album.relink.errors.catalog")?;
+        let rows = stmt
+            .query_map([album_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|_| "album.relink.errors.catalog")?;
+        for row in rows {
+            let (folder, name, size) = row.map_err(|_| "album.relink.errors.catalog")?;
+            let size = size.max(0) as u64;
+            catalog.files += 1;
+            catalog.size += size;
+            let relative = Path::new(&folder)
+                .strip_prefix(expected_path)
+                .ok()
+                .map(|folder| folder.join(name));
+            if let Some(relative) = relative.filter(|path| {
+                path.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            }) {
+                catalog.entries.entry(relative).or_default().push(size);
+            } else {
+                catalog.unmatched += 1;
+            }
+        }
+        drop(stmt);
+        tx.commit().map_err(|_| "album.relink.errors.catalog")?;
+        Ok(catalog)
+    }
+
+    pub(crate) fn apply_relink(
+        conn: &mut rusqlite::Connection,
+        album_id: i64,
+        expected_path: &str,
+        target: &str,
+        expected_locations: &[String],
+    ) -> Result<(), String> {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if Self::relink_locations(&tx, album_id, expected_path)? != expected_locations {
+            return Err("album.relink.errors.changed".into());
+        }
+        let mut stmt = tx
+            .prepare("SELECT id,path FROM afolders WHERE album_id=?1")
+            .map_err(|e| e.to_string())?;
+        let folders = stmt
+            .query_map([album_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        for (id, path) in folders {
+            let Ok(relative) = Path::new(&path).strip_prefix(expected_path) else {
+                // Do not guess, delete, or merge historical records outside the current tree.
+                continue;
+            };
+            if relative
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                continue;
+            }
+            let updated = if relative.as_os_str().is_empty() {
+                PathBuf::from(target)
+            } else {
+                Path::new(target).join(relative)
+            };
+            tx.execute(
+                "UPDATE afolders SET path=?2,name=CASE WHEN ?3 THEN ?4 ELSE name END WHERE id=?1",
+                rusqlite::params![
+                    id,
+                    updated.to_str(),
+                    relative.as_os_str().is_empty(),
+                    t_utils::get_file_name(target)
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        // Inodes are filesystem-local, including historical folders outside the old root.
+        tx.execute("UPDATE afolders SET inode=NULL WHERE album_id=?1", [album_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("UPDATE afiles SET inode=NULL WHERE folder_id IN (SELECT id FROM afolders WHERE album_id=?1)", [album_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE albums SET path=?2 WHERE id=?1",
+            rusqlite::params![album_id, target],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS album_relink_protection (
+            album_id INTEGER PRIMARY KEY REFERENCES albums(id) ON DELETE CASCADE
+        )").map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR IGNORE INTO album_relink_protection VALUES (?1)", [album_id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn allows_file_type(&self, file_type: i64) -> bool {
         let bit = match file_type { 1 => 1, 2 => 2, 3 => 4, _ => return true };
         self.file_types & bit != 0
@@ -250,10 +451,64 @@ impl Album {
         Self::path_is_excluded(Path::new(&self.path), &self.excluded_folders, path)
     }
 
+    fn normalize_excluded_folder(raw: &str) -> Result<String, String> {
+        if raw.is_empty() || raw.contains('\\') || raw.contains('\0')
+            || raw.starts_with('/') || raw.ends_with('/') {
+            return Err("Excluded folders must be relative folder paths".into());
+        }
+        let mut parts = Vec::new();
+        for segment in raw.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err("Excluded folders must be relative folder paths".into());
+            }
+            let mut components = Path::new(segment).components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+            {
+                return Err("Excluded folders must be relative folder paths".into());
+            }
+            parts.push(segment);
+        }
+        Ok(parts.join("/"))
+    }
+
+    fn normalize_excluded_folders(excluded_folders: &[String]) -> Result<Vec<String>, String> {
+        let mut normalized = excluded_folders
+            .iter()
+            .map(|raw| Self::normalize_excluded_folder(raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        normalized.sort();
+        normalized.dedup();
+        // Drop nested paths already covered by an excluded ancestor.
+        let mut pruned: Vec<String> = Vec::with_capacity(normalized.len());
+        for path in normalized {
+            if !pruned.iter().any(|ancestor| {
+                path.strip_prefix(ancestor.as_str()).is_some_and(|rest| rest.starts_with('/'))
+            }) {
+                pruned.push(path);
+            }
+        }
+        Ok(pruned)
+    }
+
     pub(crate) fn path_is_excluded(root: &Path, excluded_folders: &[String], path: &Path) -> bool {
         let Ok(relative) = path.strip_prefix(root) else { return false; };
-        relative.components().next().is_some_and(|component| {
-            excluded_folders.iter().any(|folder| component.as_os_str() == folder.as_str())
+        if relative.as_os_str().is_empty() {
+            return false;
+        }
+        excluded_folders.iter().any(|excluded| {
+            let mut rel = relative.components();
+            let mut exc = excluded.split('/').filter(|segment| !segment.is_empty());
+            let Some(first) = exc.next() else { return false; };
+            if rel.next().is_none_or(|component| component.as_os_str() != first) {
+                return false;
+            }
+            for segment in exc {
+                if rel.next().is_none_or(|component| component.as_os_str() != segment) {
+                    return false;
+                }
+            }
+            true
         })
     }
 
@@ -262,14 +517,9 @@ impl Album {
         if !(1..=7).contains(&file_types) || !matches!(small_image_filter, 0 | 160 | 320 | 640) {
             return Err("Invalid album filters".into());
         }
-        // Only one normal path component is allowed; never accept a relative traversal or glob.
-        if excluded_folders.iter().any(|name| name.is_empty() || name == "." || name == ".."
-            || name.contains('/') || name.contains('\\') || name.contains('\0')
-            || !matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_)))) {
-            return Err("Excluded folders must be first-level subfolder names".into());
-        }
+        let normalized = Self::normalize_excluded_folders(excluded_folders)?;
         let mut conn = open_conn()?;
-        Self::edit_on(&mut conn, id, name, description, file_types, small_image_filter, excluded_folders)
+        Self::edit_on(&mut conn, id, name, description, file_types, small_image_filter, &normalized)
     }
 
     fn edit_on(conn: &mut Connection, id: i64, name: &str, description: &str, file_types: i64,
@@ -539,7 +789,15 @@ impl Album {
 
     /// update last scan time
     pub fn update_last_scan_time(album_id: i64, scan_time: i64) -> Result<usize, String> {
-        Self::update_column(album_id, "last_scan_time", &scan_time)
+        let mut conn = open_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let changed = tx.execute("UPDATE albums SET last_scan_time=?2 WHERE id=?1", params![album_id, scan_time])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM folder_scan_state WHERE scanner=?1
+            AND folder_id IN (SELECT id FROM afolders WHERE album_id=?2)",
+            params![FolderScanState::DEFERRED_ALBUM, album_id]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(changed)
     }
 
     pub fn update_last_scan_results(
@@ -703,20 +961,21 @@ impl Album {
 
     /// Count files visible in the current browse filter for every album.
     /// This is read-only; scan completion persists the matching index totals.
-    pub fn get_visible_counts() -> Result<HashMap<i64, i64>, String> {
+    pub fn get_visible_counts(album_id: Option<i64>) -> Result<HashMap<i64, i64>, String> {
         let conn = open_conn()?;
         let query = format!(
             "SELECT b.album_id, COUNT(DISTINCT a.id)
              FROM afiles a
              JOIN afolders b ON b.id = a.folder_id
-             WHERE {} AND {}{}
+             WHERE {} AND {}{}{}
              GROUP BY b.album_id",
             AFile::search_exclusion_condition("b"),
             AFile::live_photo_companion_exclusion_condition(),
             AFile::album_filter_sql("a"),
+            if album_id.is_some() { " AND b.album_id = ?1" } else { "" },
         );
         let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        let rows = stmt.query_map(rusqlite::params_from_iter(album_id), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<HashMap<_, _>, _>>().map_err(|e| e.to_string())
     }
@@ -755,6 +1014,8 @@ pub struct AFolder {
     pub is_excluded_from_search: Option<bool>, // exclude folder and children from search
     pub file_count: Option<i64>,               // file count (populated by get_favorite_folders)
     pub has_subfolders: Option<bool>,          // cached direct-subfolder state
+    #[serde(default)]
+    pub is_unscanned: bool,                    // computed for sidebar records, not a DB column
 }
 
 #[derive(Debug, Clone)]
@@ -956,6 +1217,9 @@ impl AFolder {
             )
             .map_err(|e| e.to_string())?;
         }
+        for (old_path, new_path) in &moves {
+            tx.execute("UPDATE albums SET path=?3 WHERE id=?1 AND path=?2", params![album_id, old_path, new_path]).map_err(|e| e.to_string())?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1032,6 +1296,7 @@ impl AFolder {
             is_excluded_from_search: Some(false),
             file_count: None,
             has_subfolders: None,
+            is_unscanned: false,
         })
     }
 
@@ -1048,6 +1313,7 @@ impl AFolder {
             is_excluded_from_search: row.get(7)?,
             file_count: None,
             has_subfolders: row.get(8)?,
+            is_unscanned: false,
         })
     }
 
@@ -1112,6 +1378,26 @@ impl AFolder {
         let mut folders = Vec::new();
         for folder in rows {
             folders.push(folder.map_err(|e| e.to_string())?);
+        }
+        Ok(folders)
+    }
+
+    pub fn get_in_album(album_id: i64) -> Result<Vec<Self>, String> {
+        let conn = open_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, album_id, name, path, created_at, modified_at, is_favorite,
+                    COALESCE(is_excluded_from_search, 0), has_subfolders
+             FROM afolders WHERE album_id = ?1"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([album_id], Self::from_row).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_all_with_scan_state() -> Result<Vec<Self>, String> {
+        let mut folders = Self::get_all()?;
+        let unvisited = FolderScanState::unvisited_deferred_folders()?;
+        for folder in &mut folders {
+            folder.is_unscanned = folder.id.is_some_and(|id| unvisited.contains(&id));
         }
         Ok(folders)
     }
@@ -1429,6 +1715,35 @@ impl AFolder {
         Ok(result)
     }
 
+    pub fn get_flags_many(paths: &[String]) -> Result<HashMap<String, (bool, bool, bool)>, String> {
+        let mut flags = HashMap::new();
+        if paths.is_empty() {
+            return Ok(flags);
+        }
+        let conn = open_conn()?;
+        for path_chunk in paths.chunks(500) {
+            let placeholders = vec!["?"; path_chunk.len()].join(", ");
+            let query = format!(
+                "SELECT path, COALESCE(is_favorite, 0), COALESCE(is_excluded_from_search, 0),
+                    EXISTS(SELECT 1 FROM folder_scan_state s
+                        WHERE s.folder_id = afolders.id AND s.scanner = '{}')
+                FROM afolders WHERE path IN ({})",
+                FolderScanState::DIRECTORY_CONTENTS, placeholders
+            );
+            let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(path_chunk.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)? != 0, row.get::<_, bool>(3)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (path, favorite, excluded, scanned) = row.map_err(|e| e.to_string())?;
+                flags.insert(path, (favorite, excluded, scanned));
+            }
+        }
+        Ok(flags)
+    }
+
     // get a folder's is_excluded_from_search status
     pub fn get_is_excluded_from_search(folder_path: &str) -> Result<Option<bool>, String> {
         let conn = open_conn()?;
@@ -1484,6 +1799,7 @@ impl AFolder {
                     is_excluded_from_search: row.get(7)?,
                     file_count: row.get(8)?,
                     has_subfolders: None,
+                    is_unscanned: false,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1517,9 +1833,131 @@ fn missing_folder_roots(mut missing_paths: Vec<String>) -> Vec<String> {
     roots
 }
 
+#[derive(Default, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderScanCounts {
+    pub skipped_count: u64,
+    pub skipped_size: u64,
+    pub failed_count: u64,
+    pub failed_size: u64,
+}
+
 pub struct FolderScanState;
 
 impl FolderScanState {
+    pub const DIRECTORY_CONTENTS: &'static str = "directory_contents";
+    // For directory_contents, any row means a scan was attempted. This value is
+    // the persisted format tag, not a rescan trigger; only -1 requests legacy totals.
+    pub const DIRECTORY_CONTENTS_VERSION: i64 = 2;
+    // Migration-only sentinel; newly discovered directories never receive it.
+    pub const LEGACY_DIRECTORY_COUNTS: i64 = -1;
+
+    pub fn save_counts<'a>(counts: impl IntoIterator<Item = (i64, &'a FolderScanCounts)>) -> Result<(), String> {
+        let mut conn = open_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO folder_scan_state
+                    (folder_id, scanner, version, updated_at, skipped_count, skipped_size, failed_count, failed_size)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(folder_id, scanner) DO UPDATE SET
+                    version = excluded.version, updated_at = excluded.updated_at,
+                    skipped_count = excluded.skipped_count, skipped_size = excluded.skipped_size,
+                    failed_count = excluded.failed_count, failed_size = excluded.failed_size
+                 WHERE version != excluded.version OR skipped_count != excluded.skipped_count
+                    OR skipped_size != excluded.skipped_size OR failed_count != excluded.failed_count
+                    OR failed_size != excluded.failed_size"
+            ).map_err(|e| e.to_string())?;
+            for (folder, counts) in counts {
+                stmt.execute(params![folder, Self::DIRECTORY_CONTENTS,
+                    Self::DIRECTORY_CONTENTS_VERSION,
+                    chrono::Utc::now().timestamp_millis(), counts.skipped_count, counts.skipped_size,
+                    counts.failed_count, counts.failed_size]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn album_counts(album_id: i64) -> Result<FolderScanCounts, String> {
+        let conn = open_conn()?;
+        // Choose history once while original directories still need backfill.
+        let query = format!(
+            "SELECT COALESCE(MIN(s.version),0)=?3 AND COALESCE(c.last_scan_time,0)>0,
+                    COALESCE(c.skipped_count,0), COALESCE(c.skipped_size,0),
+                    COALESCE(c.failed_count,0), COALESCE(c.failed_size,0),
+                    COALESCE(SUM(s.skipped_count),0), COALESCE(SUM(s.skipped_size),0),
+                    COALESCE(SUM(s.failed_count),0), COALESCE(SUM(s.failed_size),0)
+             FROM afolders b JOIN albums c ON c.id=b.album_id
+             LEFT JOIN folder_scan_state s ON s.folder_id=b.id AND s.scanner=?2
+             WHERE b.album_id=?1 AND {} AND NOT ({})",
+            AFile::search_exclusion_condition("b"), AFile::album_folder_excluded_predicate("b", "c"),
+        );
+        conn.query_row(&query, params![album_id, Self::DIRECTORY_CONTENTS, Self::LEGACY_DIRECTORY_COUNTS], |row| {
+            let start = if row.get::<_, bool>(0)? { 1 } else { 5 };
+            Ok(FolderScanCounts {
+                skipped_count: row.get(start)?, skipped_size: row.get(start + 1)?,
+                failed_count: row.get(start + 2)?, failed_size: row.get(start + 3)?,
+            })
+        }).map_err(|e| e.to_string())
+    }
+
+    pub const DEFERRED_ALBUM: &'static str = "deferred_album";
+
+    pub fn defer_album(album_id: i64, path: &str) -> Result<(), String> {
+        let mut conn = open_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let folder = AFolder::add_to_db_with_conn(&tx, album_id, path)?;
+        tx.execute(
+            "INSERT INTO folder_scan_state (folder_id, scanner, version, updated_at)
+             VALUES (?1, ?2, 1, ?3)",
+            params![folder.id.ok_or("New folder has no id")?, Self::DEFERRED_ALBUM,
+                chrono::Utc::now().timestamp_millis()],
+        ).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// A deferred album stays on demand until its first complete album scan.
+    pub fn deferred_albums() -> Result<HashSet<i64>, String> {
+        let conn = open_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT a.id FROM albums a
+             JOIN afolders f ON f.album_id = a.id
+             JOIN folder_scan_state s ON s.folder_id = f.id
+             WHERE s.scanner = ?1 AND s.version = 1 AND COALESCE(a.last_scan_time, 0) = 0"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([Self::DEFERRED_ALBUM], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<HashSet<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Only unvisited directories in deferred albums; never materialize other albums' folders.
+    pub fn unvisited_deferred_folders() -> Result<HashSet<i64>, String> {
+        let conn = open_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.id FROM afolders f
+             WHERE f.album_id IN (
+                 SELECT root.album_id FROM folder_scan_state marker
+                 JOIN afolders root ON root.id=marker.folder_id
+                 JOIN albums a ON a.id=root.album_id
+                 WHERE marker.scanner=?1 AND marker.version=1 AND COALESCE(a.last_scan_time,0)=0
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM folder_scan_state s WHERE s.folder_id=f.id AND s.scanner=?2
+             )"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![Self::DEFERRED_ALBUM, Self::DIRECTORY_CONTENTS], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<HashSet<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// None means never scanned. Failures are retried on filesystem changes or explicit refresh.
+    pub fn directory_scan_failed(folder_id: i64) -> Result<Option<bool>, String> {
+        let conn = open_conn()?;
+        conn.query_row(
+            "SELECT failed_count > 0 FROM folder_scan_state WHERE folder_id=?1 AND scanner=?2",
+            params![folder_id, Self::DIRECTORY_CONTENTS], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())
+    }
+
     pub const LIVE_PHOTO_PAIRING: &'static str = "live_photo_pairing";
     pub const LIVE_PHOTO_PAIRING_VERSION: i64 = 5;
 
@@ -1650,6 +2088,13 @@ pub struct AFile {
     pub geo_admin1: Option<String>, // Administrative district 1
     pub geo_admin2: Option<String>, // Administrative district 2
     pub geo_cc: Option<String>,     // Country code
+
+    // IPTC Core structured location metadata
+    pub e_sublocation: Option<String>,
+    pub e_city: Option<String>,
+    pub e_state: Option<String>,
+    pub e_country: Option<String>,
+    pub e_country_code: Option<String>,
 
     // output only
     pub file_path: Option<String>,          // file path (for webview)
@@ -2125,10 +2570,22 @@ pub struct TagFilter {
     pub any: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct BrowserFilters {
+    pub favorite: Option<i64>,
+    pub rating: Option<i64>,
+    pub culling: Option<i64>,
+    pub tags: Option<i64>,
+    #[serde(default, rename = "ratingOp")]
+    pub rating_op: String,
+}
+
 /// Define the query parameters struct for file queries
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryParams {
+    #[serde(default)]
+    pub browser_filters: BrowserFilters,
     pub search_file_name: String, // filename and metadata text search
     pub search_file_type: i64,
     pub sort_type: i64,
@@ -2139,6 +2596,8 @@ pub struct QueryParams {
     pub search_folder: String,
     pub start_date: i64,
     pub end_date: i64,
+    #[serde(default)]
+    pub added_since: i64,
     pub calendar_sort: i64, // 0=taken asc … 5=modified desc (sort / 2 → column)
     #[serde(default)]
     pub folder_sort: i64, // 0=name asc, 1=name desc, 2=date asc, 3=date desc
@@ -2192,6 +2651,8 @@ pub struct SmartRule {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SmartQueryParams {
+    #[serde(default)]
+    pub browser_filters: BrowserFilters,
     #[serde(default = "default_smart_query_version")]
     pub version: i32,
     #[serde(default = "default_smart_query_match")]
@@ -2295,6 +2756,8 @@ const GROUP_BY_CULLING: i64 = 10;
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageSearchParams {
+    #[serde(default)]
+    pub scope_file_ids: Option<Vec<i64>>,
     pub search_text: String,  // search image text (for AI search)
     pub file_id: Option<i64>, // file id (for similar image search)
     pub threshold: f32,       // search threshold
@@ -2305,9 +2768,20 @@ pub struct ImageSearchParams {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryVisibleCounts {
-    pub all: i64, pub favorite: i64, pub today: i64, pub rated: i64, pub unrated: i64,
-    pub rating_1: i64, pub rating_2: i64, pub rating_3: i64, pub rating_4: i64, pub rating_5: i64,
-    pub pick: i64, pub reject: i64, pub unreviewed: i64,
+    pub all: i64,
+    pub favorite: i64,
+    pub today: i64,
+    pub rated: i64,
+    pub unrated: i64,
+    pub recently_added: i64,
+    pub rating_1: i64,
+    pub rating_2: i64,
+    pub rating_3: i64,
+    pub rating_4: i64,
+    pub rating_5: i64,
+    pub pick: i64,
+    pub reject: i64,
+    pub unreviewed: i64,
 }
 
 /// What a scan may do with a file without downloading it.
@@ -2359,8 +2833,50 @@ impl AFile {
 
     fn get_library_visible_counts_on(conn: &Connection) -> Result<LibraryVisibleCounts, String> {
         let today = chrono::Local::now().format("%m-%d").to_string();
-        let query = format!("SELECT COUNT(*), COALESCE(SUM(a.is_favorite=1),0), COALESCE(SUM(strftime('%m-%d',a.taken_date,'unixepoch','localtime')=?1),0), COALESCE(SUM(a.rating>0),0), COALESCE(SUM(a.rating=0),0), COALESCE(SUM(a.rating=1),0), COALESCE(SUM(a.rating=2),0), COALESCE(SUM(a.rating=3),0), COALESCE(SUM(a.rating=4),0), COALESCE(SUM(a.rating=5),0), COALESCE(SUM(a.culling_flag=1),0), COALESCE(SUM(a.culling_flag=2),0), COALESCE(SUM(a.culling_flag=0),0) FROM afiles a JOIN afolders b ON b.id=a.folder_id WHERE {} AND {}{}", Self::search_exclusion_condition("b"), Self::live_photo_companion_exclusion_condition(), Self::album_filter_sql("a"));
-        conn.query_row(&query, params![today], |r| Ok(LibraryVisibleCounts { all:r.get(0)?, favorite:r.get(1)?, today:r.get(2)?, rated:r.get(3)?, unrated:r.get(4)?, rating_1:r.get(5)?, rating_2:r.get(6)?, rating_3:r.get(7)?, rating_4:r.get(8)?, rating_5:r.get(9)?, pick:r.get(10)?, reject:r.get(11)?, unreviewed:r.get(12)? })).map_err(|e| e.to_string())
+        let query = format!(
+            "SELECT COUNT(*),
+                COALESCE(SUM(a.is_favorite=1),0),
+                COALESCE(SUM(strftime('%m-%d',a.taken_date,'unixepoch','localtime')=?1),0),
+                COALESCE(SUM(a.rating>0),0),
+                COALESCE(SUM(a.rating=0),0),
+                COALESCE(SUM(a.rating=1),0),
+                COALESCE(SUM(a.rating=2),0),
+                COALESCE(SUM(a.rating=3),0),
+                COALESCE(SUM(a.rating=4),0),
+                COALESCE(SUM(a.rating=5),0),
+                COALESCE(SUM(a.culling_flag=1),0),
+                COALESCE(SUM(a.culling_flag=2),0),
+                COALESCE(SUM(a.culling_flag=0),0),
+                COALESCE(SUM(a.added_at >= ?2),0)
+             FROM afiles a JOIN afolders b ON b.id=a.folder_id
+             WHERE {} AND {}{}",
+            Self::search_exclusion_condition("b"),
+            Self::live_photo_companion_exclusion_condition(),
+            Self::album_filter_sql("a")
+        );
+        conn.query_row(
+            &query,
+            params![today, chrono::Utc::now().timestamp() - 30 * 24 * 60 * 60],
+            |r| {
+                Ok(LibraryVisibleCounts {
+                    all: r.get(0)?,
+                    favorite: r.get(1)?,
+                    today: r.get(2)?,
+                    rated: r.get(3)?,
+                    unrated: r.get(4)?,
+                    rating_1: r.get(5)?,
+                    rating_2: r.get(6)?,
+                    rating_3: r.get(7)?,
+                    rating_4: r.get(8)?,
+                    rating_5: r.get(9)?,
+                    pick: r.get(10)?,
+                    reject: r.get(11)?,
+                    unreviewed: r.get(12)?,
+                    recently_added: r.get(13)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// Exclude files whose folder path is the excluded folder itself or one of its children.
@@ -2430,6 +2946,10 @@ impl AFile {
     }
 
     fn new_with_raw_info(folder_id: i64, file_path: &str, file_type: i64, raw_info: Option<t_libraw::RawInfo>) -> Result<Self, String> {
+        Self::new_with_raw_info_and_status(folder_id, file_path, file_type, raw_info).map(|(file, _)| file)
+    }
+
+    fn new_with_raw_info_and_status(folder_id: i64, file_path: &str, file_type: i64, raw_info: Option<t_libraw::RawInfo>) -> Result<(Self, bool), String> {
         let raw_info = if file_type == 3 {
             raw_info.or_else(|| t_libraw::get_raw_info(file_path).ok())
         } else { None };
@@ -2462,6 +2982,11 @@ impl AFile {
         let mut e_orientation: Option<u32> = None;
         let mut e_title = None;
         let mut e_headline = None;
+        let mut e_sublocation = None;
+        let mut e_city = None;
+        let mut e_state = None;
+        let mut e_country = None;
+        let mut e_country_code = None;
         let mut gps_latitude: Option<f64> = None;
         let mut gps_longitude: Option<f64> = None;
         let mut gps_altitude: Option<f64> = None;
@@ -2553,6 +3078,15 @@ impl AFile {
             t_utils::detect_file_format_label(file_path, file_type)
         };
 
+        let (deep, embedded_read_ok) = if matches!(file_type, 1 | 2 | 3) {
+            match crate::metadata::embedded::try_read(Path::new(file_path)) {
+                Ok(meta) => (meta, true),
+                Err(_) => (Default::default(), false),
+            }
+        } else {
+            (Default::default(), true)
+        };
+
         if file_type == 1 || file_type == 3 {
             // Image file — reuse the pre-read header when it contains EXIF.
             // Some older JPEGs place EXIF after large APP segments (such as an
@@ -2618,13 +3152,13 @@ impl AFile {
             gps_longitude = lon;
             gps_altitude = alt;
 
-            taken_date = Self::get_exif_field(&exif, CaptureField::DateTimeOriginal.exif())
-                .and_then(|exif_date| t_utils::meta_date_to_timestamp(&exif_date))
-                .or(file_info.modified);
+            (e_date_time, taken_date) = Self::photo_capture_date(
+                &exif, file_header_deref, &deep,
+                raw_info.as_ref().and_then(|info| info.meta.timestamp), file_info.modified,
+            );
 
             e_make = Self::get_exif_field(&exif, CaptureField::Make.exif());
             e_model = Self::get_exif_field(&exif, CaptureField::Model.exif());
-            e_date_time = Self::get_exif_field(&exif, CaptureField::DateTimeOriginal.exif());
             e_software = Self::get_exif_field(&exif, CaptureField::Software.exif());
             e_artist = Self::get_exif_field(&exif, CaptureField::Artist.exif());
             e_copyright = Self::get_exif_field(&exif, CaptureField::Copyright.exif());
@@ -2705,18 +3239,12 @@ impl AFile {
                     if e_lens_model.is_none() {
                         e_lens_model = meta.lens_model;
                     }
-                    if taken_date == file_info.modified {
-                        if let Some(ts) = meta.timestamp {
-                            taken_date = Some(ts);
-                        }
-                    }
                 }
             }
 
             // Binary String Fallback if metadata is still missing (Industry standard for tough files)
             if e_make.is_none()
                 || e_model.is_none()
-                || e_date_time.is_none()
                 || e_software.is_none()
                 || e_lens_make.is_none()
                 || e_lens_model.is_none()
@@ -2728,10 +3256,6 @@ impl AFile {
                     }
                     if e_model.is_none() {
                         e_model = Self::scrape_ascii_from_tag(data, tiff_base, 0x0110);
-                    }
-                    if e_date_time.is_none() {
-                        e_date_time = Self::scrape_ascii_from_tag(data, tiff_base, 0x9003)
-                            .or_else(|| Self::scrape_ascii_from_tag(data, tiff_base, 0x0132));
                     }
                     if e_software.is_none() {
                         e_software = Self::scrape_ascii_from_tag(data, tiff_base, 0x0131);
@@ -2758,21 +3282,11 @@ impl AFile {
                     e_lens_make = t_lens::infer_lens_make(model).map(|s| s.to_string());
                 }
             }
-
-            // Re-update taken_date if we found e_date_time via binary fallback
-            taken_date = Self::capture_date_with_fallback(
-                taken_date, file_info.modified, e_date_time.as_deref());
-        } else if file_type == 2 {
-            taken_date = e_date_time
-                .as_ref()
-                .and_then(|dt| t_utils::meta_date_to_timestamp(dt))
-                .or(file_info.modified);
         }
 
         // Deep metadata supplements missing fields without replacing values
         // already supplied by EXIF, video probing, or LibRaw.
         if matches!(file_type, 1 | 2 | 3) {
-            let deep = crate::metadata::embedded::read(Path::new(file_path));
             icc_profile = deep.icc_profile;
             color_space = deep.color_space;
             bit_depth = deep.bit_depth;
@@ -2784,14 +3298,21 @@ impl AFile {
             e_software = e_software.or(deep.software);
             e_title = deep.title;
             e_headline = deep.headline;
+            e_sublocation = deep.sublocation;
+            e_city = deep.city;
+            e_state = deep.state;
+            e_country = deep.country;
+            e_country_code = deep.country_code;
             e_lens_make = e_lens_make.or(deep.lens_make);
             e_lens_model = e_lens_model.or(deep.lens_model);
             if e_lens_make.is_none() {
                 e_lens_make = e_lens_model.as_deref().and_then(t_lens::infer_lens_make).map(str::to_owned);
             }
-            e_date_time = e_date_time.or(deep.date);
-            taken_date = Self::capture_date_with_fallback(
-                taken_date, file_info.modified, e_date_time.as_deref());
+            if file_type == 2 {
+                e_date_time = e_date_time.or(deep.date);
+                taken_date = e_date_time.as_deref()
+                    .and_then(t_utils::meta_date_to_timestamp).or(file_info.modified);
+            }
             if gps_latitude.is_none() && gps_longitude.is_none() {
                 gps_latitude = deep.latitude;
                 gps_longitude = deep.longitude;
@@ -2881,6 +3402,12 @@ impl AFile {
             geo_admin2,
             geo_cc,
 
+            e_sublocation,
+            e_city,
+            e_state,
+            e_country,
+            e_country_code,
+
             file_path: None,
             album_id: None,
             album_name: None,
@@ -2899,29 +3426,52 @@ impl AFile {
             metadata_pending: false,
         };
 
-        Ok(file)
+        Ok((file, embedded_read_ok))
     }
 
-    fn capture_date_with_fallback(taken: Option<i64>, modified: Option<i64>, date: Option<&str>) -> Option<i64> {
-        if taken == modified {
-            date.and_then(t_utils::meta_date_to_timestamp).or(taken)
-        } else { taken }
+    // A display date and its timestamp always come from the same valid candidate.
+    fn photo_capture_date(
+        exif: &Option<exif::Exif>,
+        header: Option<&[u8]>,
+        deep: &crate::metadata::embedded::Metadata,
+        raw_timestamp: Option<i64>,
+        modified: Option<i64>,
+    ) -> (Option<String>, Option<i64>) {
+        let tiff_base = header.and_then(Self::find_tiff_base);
+        let read = |tag, binary_tag, backend: Option<&str>| {
+            let parse = |date: String| t_utils::meta_date_to_timestamp(&date).map(|taken| (date, taken));
+            Self::get_exif_field(exif, tag).and_then(parse)
+                .or_else(|| header.and_then(|bytes| Self::scrape_ascii_from_tag(bytes, tiff_base, binary_tag)).and_then(parse))
+                .or_else(|| backend.map(str::to_owned).and_then(parse))
+        };
+        let selected = read(CaptureField::DateTimeOriginal.exif(), 0x9003, deep.date.as_deref())
+            // Preserve LibRaw's native capture timestamp ahead of weaker image dates.
+            .or_else(|| raw_timestamp.and_then(|taken| {
+                let local = chrono::DateTime::from_timestamp(taken, 0)?.with_timezone(&chrono::Local);
+                Some((local.format("%Y:%m:%d %H:%M:%S").to_string(), taken))
+            }))
+            .or_else(|| read(CaptureField::DateTimeDigitized.exif(), 0x9004, deep.digitized_date.as_deref()))
+            .or_else(|| read(exif::Tag::DateTime, 0x0132, None));
+        match selected {
+            Some((date, taken)) => (Some(date), Some(taken)),
+            None => (None, modified),
+        }
     }
 
-    pub(crate) fn native_capture_date(file_path: &str, file_type: i64) -> Result<(Option<String>, Option<i64>), String> {
-        let file = Self::new(0, file_path, file_type)?;
-        Ok((file.e_date_time, file.taken_date))
-    }
-
-    /// Read the capture timestamp used by Lap before a file is imported.
-    /// This keeps date-organized imports consistent with the timestamp shown
-    /// after the same file has been indexed.
-    pub fn capture_timestamp_with_raw_info(file_path: &str, file_type: i64, raw_info: Option<&t_libraw::RawInfo>) -> Result<i64, String> {
+    /// Read native capture text and timestamp without extracting dimensions or geocoding.
+    /// Shared by date-organized imports and restoration after an XMP date override is removed.
+    pub(crate) fn native_capture_date(
+        file_path: &str,
+        file_type: i64,
+        raw_info: Option<&t_libraw::RawInfo>,
+    ) -> Result<(Option<String>, Option<i64>), String> {
         let modified = t_utils::systemtime_to_timestamp(
             std::fs::metadata(file_path).map_err(|e| e.to_string())?.modified().ok());
-        let taken = if file_type == 2 {
-            t_video::get_video_metadata(file_path)?.e_date_time
-                .as_deref().and_then(t_utils::meta_date_to_timestamp).or(modified)
+        let date = if file_type == 2 {
+            let date = t_video::get_video_metadata(file_path)?.e_date_time
+                .or_else(|| crate::metadata::embedded::read(Path::new(file_path)).date);
+            let taken = date.as_deref().and_then(t_utils::meta_date_to_timestamp).or(modified);
+            (date, taken)
         } else if file_type == 1 || file_type == 3 {
             use std::io::Read;
             let header = std::fs::File::open(file_path).ok().and_then(|mut file| {
@@ -2934,25 +3484,26 @@ impl AFile {
                         .then(|| t_image::read_exif_permissive(file_path)).flatten()
                 })
             } else { t_image::read_exif_permissive(file_path) };
-            let mut date = Self::get_exif_field(&exif, CaptureField::DateTimeOriginal.exif());
-            let mut taken = date.as_deref().and_then(t_utils::meta_date_to_timestamp).or(modified);
-            if file_type == 3 && taken == modified {
-                let timestamp = match raw_info {
+            let has_original = Self::get_exif_field(&exif, CaptureField::DateTimeOriginal.exif())
+                .as_deref().and_then(t_utils::meta_date_to_timestamp).is_some();
+            // Keep the common EXIF path cheap; use the backend only for a missing/invalid original.
+            let deep = if has_original { Default::default() }
+                else { crate::metadata::embedded::read(Path::new(file_path)) };
+            let raw_timestamp = if file_type == 3 && !has_original {
+                match raw_info {
                     Some(info) => info.meta.timestamp,
                     None => t_libraw::get_raw_meta(file_path).ok().and_then(|meta| meta.timestamp),
-                };
-                taken = timestamp.or(taken);
-            }
-            if date.is_none() {
-                if let Some(bytes) = header.as_deref() {
-                    let tiff_base = Self::find_tiff_base(bytes);
-                    date = Self::scrape_ascii_from_tag(bytes, tiff_base, 0x9003)
-                        .or_else(|| Self::scrape_ascii_from_tag(bytes, tiff_base, 0x0132));
                 }
-            }
-            Self::capture_date_with_fallback(taken, modified, date.as_deref())
-        } else { modified };
-        taken.ok_or_else(|| format!("Could not read a date from: {}", file_path))
+            } else { None };
+            Self::photo_capture_date(&exif, header.as_deref(), &deep, raw_timestamp, modified)
+        } else { (None, modified) };
+        Ok(date)
+    }
+
+    /// Read the same timestamp used by scans before deciding an import destination.
+    pub fn capture_timestamp_with_raw_info(file_path: &str, file_type: i64, raw_info: Option<&t_libraw::RawInfo>) -> Result<i64, String> {
+        Self::native_capture_date(file_path, file_type, raw_info)?.1
+            .ok_or_else(|| format!("Could not read a date from: {}", file_path))
     }
 
     pub(crate) fn geocode(
@@ -3196,9 +3747,10 @@ impl AFile {
                 e_software,
                 gps_latitude, gps_longitude, gps_altitude,
                 geo_name, geo_admin1, geo_admin2, geo_cc,
+                e_sublocation, e_city, e_state, e_country, e_country_code,
                 last_scan_time, content_identifier, media_subtype, motion_photo_offset, cloud_only, metadata_pending
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57)
             ON CONFLICT(folder_id, name) DO NOTHING",
             params![
                 self.folder_id,
@@ -3257,6 +3809,12 @@ impl AFile {
                 self.geo_admin2,
                 self.geo_cc,
 
+                self.e_sublocation,
+                self.e_city,
+                self.e_state,
+                self.e_country,
+                self.e_country_code,
+
                 self.last_scan_time,
                 self.content_identifier,
                 self.media_subtype,
@@ -3269,30 +3827,41 @@ impl AFile {
     }
 
     /// update a file into db
-    fn update(file_id: i64, file: &Self, import_xmp: bool) -> Result<usize, String> {
+    fn update(file_id: i64, file: &Self, import_xmp: bool, embedded_read_ok: bool) -> Result<usize, String> {
         let mut conn = open_conn()?;
+        Self::update_with_conn(&mut conn, file_id, file, import_xmp, embedded_read_ok)
+    }
+
+    fn update_with_conn(conn: &mut Connection, file_id: i64, file: &Self, import_xmp: bool, embedded_read_ok: bool) -> Result<usize, String> {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE axmp_sync_control SET paused=paused+1", []).map_err(|e| e.to_string())?;
+        let preserve_iptc_location = import_xmp || !embedded_read_ok;
         let result = tx.execute(
             "UPDATE afiles SET
                 name = ?1, name_pinyin = ?2, size = ?3, file_type = ?4, format_label = ?5, created_at = ?6, modified_at = ?7, inode = ?8,
-                taken_date = CASE WHEN ?47 THEN taken_date ELSE ?9 END,
+                taken_date = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 512) != 0 THEN taken_date ELSE ?9 END,
                 width = ?10, height = ?11, duration = ?12, icc_profile = ?13, color_space = ?14, bit_depth = ?15,
                 rating = ?16,
                 e_make = ?17, e_model = ?18, e_lens_make = ?19, e_lens_model = ?20,
-                e_date_time = CASE WHEN ?47 THEN e_date_time ELSE ?21 END,
+                e_date_time = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 512) != 0 THEN e_date_time ELSE ?21 END,
                 e_exposure_bias = ?22, e_exposure_time = ?23, e_f_number = ?24, e_focal_length = ?25, e_iso_speed = ?26, e_flash = ?27, e_orientation = ?28,
                 e_title = COALESCE(e_title, NULLIF(?29, '')),
                 e_headline = COALESCE(e_headline, NULLIF(?30, '')), e_description = ?31,
                 e_artist = COALESCE(e_artist, NULLIF(?32, '')),
                 e_copyright = COALESCE(e_copyright, NULLIF(?33, '')),
                 e_software = ?34,
-                gps_latitude = CASE WHEN ?47 THEN gps_latitude ELSE ?35 END,
-                gps_longitude = CASE WHEN ?47 THEN gps_longitude ELSE ?36 END,
-                gps_altitude = CASE WHEN ?47 THEN gps_altitude ELSE ?37 END,
-                geo_name = CASE WHEN ?47 THEN geo_name ELSE ?38 END,
-                geo_admin1 = CASE WHEN ?47 THEN geo_admin1 ELSE ?39 END,
-                geo_admin2 = CASE WHEN ?47 THEN geo_admin2 ELSE ?40 END,
-                geo_cc = CASE WHEN ?47 THEN geo_cc ELSE ?41 END,
+                gps_latitude = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN gps_latitude ELSE ?35 END,
+                gps_longitude = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN gps_longitude ELSE ?36 END,
+                gps_altitude = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN gps_altitude ELSE ?37 END,
+                geo_name = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN geo_name ELSE ?38 END,
+                geo_admin1 = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN geo_admin1 ELSE ?39 END,
+                geo_admin2 = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN geo_admin2 ELSE ?40 END,
+                geo_cc = CASE WHEN ?47 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 1024) != 0 THEN geo_cc ELSE ?41 END,
+                e_sublocation = CASE WHEN ?53 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 2048) != 0 THEN e_sublocation ELSE NULLIF(?48, '') END,
+                e_city = CASE WHEN ?53 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 4096) != 0 THEN e_city ELSE NULLIF(?49, '') END,
+                e_state = CASE WHEN ?53 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 8192) != 0 THEN e_state ELSE NULLIF(?50, '') END,
+                e_country = CASE WHEN ?53 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 16384) != 0 THEN e_country ELSE NULLIF(?51, '') END,
+                e_country_code = CASE WHEN ?53 OR (COALESCE((SELECT dirty FROM axmp_imports WHERE file_id=?46), 0) & 32768) != 0 THEN e_country_code ELSE NULLIF(?52, '') END,
                 last_scan_time = ?42, content_identifier = ?43, media_subtype = ?44, motion_photo_offset = ?45, metadata_pending = 0
             WHERE id = ?46",
             params![
@@ -3352,12 +3921,19 @@ impl AFile {
                 file.motion_photo_offset,
                 file_id,
                 import_xmp,
+                file.e_sublocation,
+                file.e_city,
+                file.e_state,
+                file.e_country,
+                file.e_country_code,
+                preserve_iptc_location,
             ]
         ).map_err(|e| e.to_string())?;
         if !import_xmp {
             tx.execute("UPDATE axmp_imports SET fingerprint=NULL WHERE file_id=?1 AND fingerprint IS NOT NULL", [file_id])
                 .map_err(|e| e.to_string())?;
         }
+        tx.execute("UPDATE axmp_sync_control SET paused=paused-1", []).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
@@ -3539,7 +4115,12 @@ impl AFile {
                 a.cloud_only,
                 a.metadata_pending,
                 COALESCE(lpv.size, 0),
-                lpv.name AS live_photo_video_name
+                lpv.name AS live_photo_video_name,
+                a.e_sublocation,
+                a.e_city,
+                a.e_state,
+                a.e_country,
+                a.e_country_code
             FROM afiles a
             LEFT JOIN afolders b ON a.folder_id = b.id
             LEFT JOIN albums c ON b.album_id = c.id
@@ -3611,6 +4192,12 @@ impl AFile {
             geo_admin1: row.get(46)?,
             geo_admin2: row.get(47)?,
             geo_cc: row.get(48)?,
+
+            e_sublocation: row.get(66)?,
+            e_city: row.get(67)?,
+            e_state: row.get(68)?,
+            e_country: row.get(69)?,
+            e_country_code: row.get(70)?,
 
             file_path: Some(t_utils::get_file_path(
                 row.get::<_, String>(49)?.as_str(),
@@ -4083,9 +4670,23 @@ impl AFile {
     ) -> Result<(Self, i32), String> {
         let _xmp_scan = crate::metadata::xmp::sidecar_scan(last_scan_time);
         // Check if the file exists
-        let existing_file = Self::fetch(folder_id, file_path)?;
+        let mut existing_file = Self::fetch(folder_id, file_path)?;
         // Opening an online-only file downloads it: decide from its attributes first.
         let metadata = std::fs::metadata(file_path).map_err(|e| e.to_string())?;
+        // Re-establish identity by the matched path after Relink, even for unchanged files.
+        if let Some(file) = existing_file.as_mut().filter(|file| file.inode.is_none()) {
+            #[cfg(unix)]
+            let inode = {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino() as i64
+            };
+            #[cfg(windows)]
+            let inode = t_utils::FileInfo::new(file_path)?.inode as i64;
+            if inode != 0 && let Some(id) = file.id {
+                Self::update_column(id, "inode", &inode)?;
+                file.inode = Some(inode);
+            }
+        }
         let action = cloud_scan_action(
             t_utils::is_cloud_only(&metadata),
             existing_file.as_ref(),
@@ -4149,6 +4750,11 @@ impl AFile {
             if file_type == 2
                 && let Some(id) = file.id
                 && file.e_date_time.as_deref().and_then(t_utils::metadata_wallclock_date).is_some()
+                && open_conn()?.query_row(
+                    "SELECT (COALESCE(dirty, 0) & 512) = 0 FROM axmp_imports WHERE file_id = ?1",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                ).unwrap_or(true)
                 && let Some(date) = t_video::get_video_metadata(file_path).ok().and_then(|meta| meta.e_date_time)
                 && let Some(taken) = t_utils::meta_date_to_timestamp(&date)
             {
@@ -4225,6 +4831,11 @@ impl AFile {
             new_file_struct.e_artist.take(),
             new_file_struct.e_copyright.take(),
             new_file_struct.comments.take(),
+            new_file_struct.e_sublocation.take(),
+            new_file_struct.e_city.take(),
+            new_file_struct.e_state.take(),
+            new_file_struct.e_country.take(),
+            new_file_struct.e_country_code.take(),
         ]);
         let inserted = new_file_struct.insert()?;
 
@@ -4352,18 +4963,23 @@ impl AFile {
     fn mark_metadata_import_failed(
         conn: &Connection,
         file_id: i64,
-        embedded_text: [Option<String>; 5],
+        embedded_text: [Option<String>; 10],
     ) -> Result<(), String> {
-        let [title, headline, artist, copyright, description] = embedded_text;
+        let [title, headline, artist, copyright, description, sublocation, city, state, country, country_code] = embedded_text;
         conn.execute(
             "UPDATE afiles SET metadata_pending=1,
                 e_title=COALESCE(e_title, NULLIF(?2, '')),
                 e_headline=COALESCE(e_headline, NULLIF(?3, '')),
                 e_artist=COALESCE(e_artist, NULLIF(?4, '')),
                 e_copyright=COALESCE(e_copyright, NULLIF(?5, '')),
-                comments=COALESCE(comments, NULLIF(?6, ''))
+                comments=COALESCE(comments, NULLIF(?6, '')),
+                e_sublocation=COALESCE(e_sublocation, NULLIF(?7, '')),
+                e_city=COALESCE(e_city, NULLIF(?8, '')),
+                e_state=COALESCE(e_state, NULLIF(?9, '')),
+                e_country=COALESCE(e_country, NULLIF(?10, '')),
+                e_country_code=COALESCE(e_country_code, NULLIF(?11, ''))
              WHERE id=?1",
-            params![file_id, title, headline, artist, copyright, description],
+            params![file_id, title, headline, artist, copyright, description, sublocation, city, state, country, country_code],
         ).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -4373,7 +4989,7 @@ impl AFile {
         file_path: &str,
         mode: crate::metadata::xmp::XmpImportMode,
         extracted_software: Option<Option<&str>>,
-        embedded_text: Option<&[Option<String>; 5]>,
+        embedded_text: Option<&[Option<String>; 10]>,
     ) -> Result<bool, String> {
         if !crate::metadata::xmp::is_xmp_import_enabled() { return Ok(false); }
         let conn = open_conn()?;
@@ -4579,6 +5195,52 @@ impl AFile {
     }
 
     /// Return successful file metadata even if the subsequent XMP import fails.
+    fn is_transient_metadata_read_error(error: &str) -> bool {
+        let lower = error.to_ascii_lowercase();
+        lower.contains("resource temporarily unavailable")
+            || lower.contains("stale")
+            || lower.contains("busy")
+            || lower.contains("used by another process")
+            || lower.contains("no such file")
+            || lower.contains("cannot find the file")
+            || lower.contains("unexpected end of file")
+            || lower.contains("failed to fill whole buffer")
+    }
+
+    fn extract_with_stability<T>(
+        mut version_fn: impl FnMut() -> String,
+        mut extract_fn: impl FnMut() -> Result<T, String>,
+        retry_delay: Duration,
+    ) -> Result<T, String> {
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let version = version_fn();
+            let extracted = extract_fn();
+            let current = version_fn();
+            if current == version {
+                match extracted {
+                    Ok(value) => return Ok(value),
+                    Err(err)
+                        if attempt + 1 < MAX_ATTEMPTS
+                            && Self::is_transient_metadata_read_error(&err) =>
+                    {
+                        std::thread::sleep(retry_delay.saturating_mul(attempt as u32 + 1));
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if attempt + 1 == MAX_ATTEMPTS {
+                return Err(match extracted {
+                    Err(err) => err,
+                    Ok(_) => "Source changed during metadata extraction".into(),
+                });
+            }
+            std::thread::sleep(retry_delay.saturating_mul(attempt as u32 + 1));
+        }
+        unreachable!()
+    }
+
     pub fn update_file_info_with_xmp_error(
         file_id: i64,
         file_path: &str,
@@ -4588,17 +5250,15 @@ impl AFile {
         // get old file info
         let old_file_info =
             Self::get_file_info(file_id)?.ok_or_else(|| "File not found".to_string())?;
+        let file_type = old_file_info.file_type.unwrap_or(0);
 
-        // Do not publish metadata extracted from a changing source.
-        let version = source_version(file_path);
-        let mut new_file_info = Self::new(
-            old_file_info.folder_id,
-            file_path,
-            old_file_info.file_type.unwrap_or(0),
+        // Retry briefly when file attributes revalidate during extraction (e.g. SMB stat caches
+        // refreshing on open/read) or an external editor finishes writing an update.
+        let (mut new_file_info, embedded_read_ok) = Self::extract_with_stability(
+            || source_version(file_path),
+            || Self::new_with_raw_info_and_status(old_file_info.folder_id, file_path, file_type, None),
+            Duration::from_millis(120),
         )?;
-        if version != source_version(file_path) {
-            return Err("Source changed during metadata extraction".into());
-        }
         new_file_info.id = Some(file_id);
         new_file_info.is_favorite = old_file_info.is_favorite;
         new_file_info.rating = old_file_info.rating;
@@ -4636,12 +5296,17 @@ impl AFile {
                 new_file_info.e_artist.take(),
                 new_file_info.e_copyright.take(),
                 None,
+                new_file_info.e_sublocation.take(),
+                new_file_info.e_city.take(),
+                new_file_info.e_state.take(),
+                new_file_info.e_country.take(),
+                new_file_info.e_country_code.take(),
             ];
             extracted_software = std::mem::replace(&mut new_file_info.e_software, old_file_info.e_software.clone());
         }
 
         // update the file info
-        Self::update(file_id, &new_file_info, import_xmp)?;
+        Self::update(file_id, &new_file_info, import_xmp, embedded_read_ok)?;
         Self::update_column(file_id, "cloud_only", &false)?;
 
         let mut import_error = None;
@@ -5399,6 +6064,21 @@ impl AFile {
             params![width, height, name.as_ref(), album_id, parent.as_ref()]).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn retain_skipped_scan_file(
+        album_id: i64,
+        path: &Path,
+        scan_time: i64,
+    ) -> Result<(), String> {
+        let parent = path.parent().ok_or("File has no parent folder")?.to_string_lossy();
+        let name = path.file_name().ok_or("File has no filename")?.to_string_lossy();
+        open_conn()?.execute(
+            "UPDATE afiles SET last_scan_time = ?1 WHERE name = ?2
+             AND folder_id IN (SELECT id FROM afolders WHERE album_id = ?3 AND path = ?4)",
+            params![scan_time, name.as_ref(), album_id, parent.as_ref()],
+        ).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     /// delete unseen files in an album (database only)
     pub fn delete_unseen_in_album(album_id: i64, current_scan_time: i64) -> Result<usize, String> {
         let mut conn = open_conn()?;
@@ -5496,6 +6176,11 @@ impl AFile {
                 "a.e_artist",
                 "a.e_copyright",
                 "a.e_software",
+                "a.e_sublocation",
+                "a.e_city",
+                "a.e_state",
+                "a.e_country",
+                "a.e_country_code",
             ];
             let matches = columns.map(|column| format!("{column} LIKE ? COLLATE NOCASE"));
             conditions.push(format!("({})", matches.join(" OR ")));
@@ -5521,6 +6206,11 @@ impl AFile {
         if !params.search_folder.is_empty() {
             conditions.push("(b.path = ?)".to_string());
             sql_params.push(Box::new(params.search_folder.clone()));
+        }
+
+        if params.added_since > 0 {
+            conditions.push("a.added_at >= ?".to_string());
+            sql_params.push(Box::new(params.added_since));
         }
 
         if params.start_date > 0 && params.end_date > 0 {
@@ -5600,6 +6290,7 @@ impl AFile {
             }
         }
 
+        Self::append_browser_filters(&params.browser_filters, &mut conditions);
         if params.is_favorite {
             conditions.push("a.is_favorite = 1".to_string());
         }
@@ -5712,6 +6403,26 @@ impl AFile {
         Self::query_files(&query, &final_params)
     }
 
+    fn append_browser_filters(filters: &BrowserFilters, conditions: &mut Vec<String>) {
+        for (value, column, max) in [(filters.favorite, "is_favorite", 1), (filters.culling, "culling_flag", 2)] {
+            if let Some(value) = value.filter(|value| (0..=max).contains(value)) {
+                conditions.push(format!("COALESCE(a.{column}, 0) = {value}"));
+            }
+        }
+        if let Some(rating) = filters.rating.filter(|value| (0..=5).contains(value)) {
+            let op = if rating == 0 { "=" } else { match filters.rating_op.as_str() { "eq" => "=", "lte" => "<=", _ => ">=" } };
+            conditions.push(format!("COALESCE(a.rating, 0) {op} {rating}"));
+        }
+        if filters.rating == Some(-2) {
+            conditions.push("COALESCE(a.rating, 0) > 0".into());
+        }
+        match filters.tags {
+            Some(0) => conditions.push("NOT EXISTS (SELECT 1 FROM afile_tags ft WHERE ft.file_id=a.id)".into()),
+            Some(1) => conditions.push("EXISTS (SELECT 1 FROM afile_tags ft WHERE ft.file_id=a.id)".into()),
+            _ => {}
+        }
+    }
+
     fn group_key_and_sort_expr(group_by: i64, calendar_sort: i64) -> Option<(String, String)> {
         let date_col = match calendar_sort / 2 {
             1 => "a.created_at",
@@ -5811,21 +6522,35 @@ impl AFile {
         }
     }
 
+    fn synchronized_group_order(group_by: i64, folder_sort: i64, calendar_sort: i64, category_sort: i64, sort_order: i64) -> String {
+        let order = i64::from(sort_order != 0);
+        let dir = if order == 0 { "ASC" } else { "DESC" };
+        match group_by {
+            GROUP_BY_RATING => format!("CAST(group_id AS INTEGER) {dir}"),
+            GROUP_BY_FILE_TYPE => format!("CASE group_id WHEN 'image' THEN 0 WHEN 'raw' THEN 1 WHEN 'video' THEN 2 ELSE 3 END {dir}"),
+            GROUP_BY_CULLING => format!("CASE group_id WHEN '1' THEN 0 WHEN '2' THEN 1 ELSE 2 END {dir}"),
+            _ => Self::group_order_clause_values(group_by,
+                folder_sort / 2 * 2 + order, calendar_sort / 2 * 2 + order, category_sort / 2 * 2 + order),
+        }
+    }
+
     fn group_order_clause(params: &QueryParams) -> String {
-        Self::group_order_clause_values(
+        Self::synchronized_group_order(
             params.group_by,
             params.folder_sort,
             params.calendar_sort,
             params.category_sort,
+            params.sort_order,
         )
     }
 
     fn smart_group_order_clause(params: &SmartQueryParams) -> String {
-        Self::group_order_clause_values(
+        Self::synchronized_group_order(
             params.group_by,
             params.folder_sort,
             params.calendar_sort,
             params.category_sort,
+            params.sort_order,
         )
     }
 
@@ -6266,6 +6991,18 @@ impl AFile {
 
     fn smart_rule_date_value(value: &JsonValue, key: &str) -> Option<i64> {
         value.get(key).and_then(Self::smart_rule_i64)
+            .filter(|timestamp| chrono::Local.timestamp_opt(*timestamp, 0).single().is_some())
+    }
+
+    fn smart_rule_day_range(timestamp: i64) -> Result<(i64, i64), String> {
+        let date = chrono::Local.timestamp_opt(timestamp, 0).single()
+            .ok_or_else(|| "Invalid date value".to_string())?.date_naive();
+        let next = date.succ_opt().ok_or_else(|| "Date out of range".to_string())?;
+        let midnight = |date: chrono::NaiveDate| {
+            chrono::Local.from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+                .earliest().map(|dt| dt.timestamp()).ok_or_else(|| "Invalid local date".to_string())
+        };
+        Ok((midnight(date)?, midnight(next)?))
     }
 
     fn smart_rule_relative_date_cutoff(value: &JsonValue) -> Result<i64, String> {
@@ -6278,17 +7015,19 @@ impl AFile {
             .get("unit")
             .and_then(JsonValue::as_str)
             .unwrap_or("day");
-        let days = match unit {
-            "day" | "days" => amount,
-            "month" | "months" => amount * 30,
-            "year" | "years" => amount * 365,
+        let days_per_unit = match unit {
+            "day" | "days" => 1,
+            "month" | "months" => 30,
+            "year" | "years" => 365,
             _ => return Err(format!("Unsupported relative date unit: {}", unit)),
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_secs() as i64;
-        Ok(now - days * 86_400)
+        amount.checked_mul(days_per_unit).and_then(|days| days.checked_mul(86_400))
+            .and_then(|seconds| now.checked_sub(seconds))
+            .ok_or_else(|| "Relative date amount too large".to_string())
     }
 
     fn smart_rule_date_period_range(value: &JsonValue) -> Result<(i64, i64), String> {
@@ -6332,9 +7071,9 @@ impl AFile {
         let orientation = Self::smart_rule_string(value)
             .ok_or_else(|| "Orientation value required".to_string())?;
         match orientation.as_str() {
-            "landscape" => Ok("(a.width > a.height)".to_string()),
-            "portrait" => Ok("(a.height > a.width)".to_string()),
-            "square" => Ok("(a.width = a.height)".to_string()),
+            "landscape" => Ok("(a.width > 0 AND a.height > 0 AND a.width > a.height)".to_string()),
+            "portrait" => Ok("(a.width > 0 AND a.height > 0 AND a.height > a.width)".to_string()),
+            "square" => Ok("(a.width > 0 AND a.height > 0 AND a.width = a.height)".to_string()),
             _ => Err(format!("Unsupported orientation value: {}", orientation)),
         }
     }
@@ -6421,6 +7160,22 @@ impl AFile {
         let operator = rule.operator.as_str();
         let value = &rule.value;
 
+        if matches!(field, "rating" | "culling" | "width" | "height" | "duration" | "size")
+            && !matches!(operator, "empty" | "not_empty") {
+            let number = |value: &JsonValue| -> Result<i64, String> {
+                Self::smart_rule_i64(value)
+                    .filter(|v| *v >= 0 && (field != "rating" || *v <= 5) && (field != "culling" || *v <= 2))
+                    .ok_or_else(|| format!("Invalid {} value", field))
+            };
+            if operator == "between" {
+                let start = number(value.get("min").or_else(|| value.get("start")).unwrap_or(&JsonValue::Null))?;
+                let end = number(value.get("max").or_else(|| value.get("end")).unwrap_or(&JsonValue::Null))?;
+                if start > end { return Err("Range start must not exceed end".to_string()); }
+            } else {
+                number(value)?;
+            }
+        }
+
         match field {
             "folder_name" => Self::build_smart_name_condition("b.name", operator, value, sql_params),
             "name" => Self::build_smart_name_condition("a.name", operator, value, sql_params),
@@ -6481,7 +7236,7 @@ impl AFile {
             }
             "rating" => {
                 let mut conditions = Vec::new();
-                Self::push_numeric_rule(&mut conditions, sql_params, "a.rating", operator, value)?;
+                Self::push_numeric_rule(&mut conditions, sql_params, "COALESCE(a.rating, 0)", operator, value)?;
                 Ok(conditions.pop().unwrap_or_else(|| "1 = 1".to_string()))
             }
             "culling" => {
@@ -6510,17 +7265,27 @@ impl AFile {
                         sql_params.push(Box::new(v));
                         Ok(format!("{} < ?", date_col))
                     }
+                    "on" => {
+                        let v = Self::smart_rule_date_value(value, "value")
+                            .ok_or_else(|| "Date value required".to_string())?;
+                        let (start, end) = Self::smart_rule_day_range(v)?;
+                        sql_params.push(Box::new(start));
+                        sql_params.push(Box::new(end));
+                        Ok(format!("({} >= ? AND {} < ?)", date_col, date_col))
+                    }
                     "after" | "gt" => {
                         let v = Self::smart_rule_date_value(value, "value")
                             .ok_or_else(|| "Date value required".to_string())?;
-                        sql_params.push(Box::new(v));
-                        Ok(format!("{} > ?", date_col))
+                        let (_, end) = Self::smart_rule_day_range(v)?;
+                        sql_params.push(Box::new(end));
+                        Ok(format!("{} >= ?", date_col))
                     }
                     "between" => {
                         let start = Self::smart_rule_date_value(value, "start")
                             .ok_or_else(|| "Date start value required".to_string())?;
                         let end = Self::smart_rule_date_value(value, "end")
                             .ok_or_else(|| "Date end value required".to_string())?;
+                        if start >= end { return Err("Date range start must precede end".to_string()); }
                         sql_params.push(Box::new(start));
                         sql_params.push(Box::new(end));
                         Ok(format!("{} >= ? AND {} < ?", date_col, date_col))
@@ -6637,6 +7402,14 @@ impl AFile {
                 }
             }
             "collection" => {
+                if matches!(operator, "empty" | "not_empty") {
+                    let condition = "EXISTS (SELECT 1 FROM acollections_files cf WHERE cf.file_id = a.id)";
+                    return Ok(if operator == "empty" {
+                        format!("NOT ({})", condition)
+                    } else {
+                        condition.to_string()
+                    });
+                }
                 let id = Self::smart_rule_i64(value)
                     .ok_or_else(|| "Collection id required".to_string())?;
                 sql_params.push(Box::new(id));
@@ -6650,6 +7423,21 @@ impl AFile {
                 }
             }
             "camera" | "lens" | "location" => {
+                if matches!(operator, "empty" | "not_empty") {
+                    let columns: &[&str] = match field {
+                        "camera" => &["a.e_make", "a.e_model"],
+                        "lens" => &["a.e_lens_make", "a.e_lens_model"],
+                        _ => &["a.geo_cc", "a.geo_admin1", "a.geo_name"],
+                    };
+                    let condition = columns.iter()
+                        .map(|column| format!("TRIM(COALESCE({}, '')) != ''", column))
+                        .collect::<Vec<_>>().join(" OR ");
+                    return Ok(if operator == "empty" {
+                        format!("NOT ({})", condition)
+                    } else {
+                        format!("({})", condition)
+                    });
+                }
                 let id = Self::smart_rule_string(value)
                     .ok_or_else(|| format!("{} id required", field))?;
                 let parts: Vec<&str> = id.split("||").collect();
@@ -6696,7 +7484,7 @@ impl AFile {
                 }
                 let condition = format!("({})", conditions.join(" AND "));
                 Ok(if matches!(operator, "not_has" | "is_not" | "neq") {
-                    format!("NOT {}", condition)
+                    format!("NOT COALESCE({}, 0)", condition)
                 } else {
                     condition
                 })
@@ -6729,6 +7517,7 @@ impl AFile {
         if let Some(condition) = Self::build_browser_file_type_condition(params.file_type) {
             conditions.push(condition);
         }
+        Self::append_browser_filters(&params.browser_filters, &mut conditions);
         if params.favorites_only {
             conditions.push("a.is_favorite = 1".to_string());
         }
@@ -7470,11 +8259,24 @@ impl AFile {
         Ok(embedding)
     }
 
+    fn image_search_scope_condition(scope_file_ids: Option<&[i64]>) -> Result<(String, Option<String>), String> {
+        let scope_json = scope_file_ids
+            .map(|ids| serde_json::to_string(ids).map_err(|error| error.to_string()))
+            .transpose()?;
+        let clause = if scope_json.is_some() {
+            " AND a.id IN (SELECT value FROM json_each(?))".to_string()
+        } else {
+            String::new()
+        };
+        Ok((clause, scope_json))
+    }
+
     /// search similar images
     pub fn search_similar_images(
         state: &State<t_ai::AiState>,
         params: ImageSearchParams,
     ) -> Result<Vec<Self>, String> {
+        if params.scope_file_ids.as_ref().is_some_and(Vec::is_empty) { return Ok(Vec::new()); }
         // 1. Determine Target Embedding
         let embedding_opt = Self::get_query_embedding(state, &params)?;
         let embedding =
@@ -7499,10 +8301,12 @@ impl AFile {
             query.push_str(&ft_condition);
         }
 
+        let (scope_clause, scope_json) = Self::image_search_scope_condition(params.scope_file_ids.as_deref())?;
+        query.push_str(&scope_clause);
         let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
 
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(rusqlite::params_from_iter(scope_json.iter()), |row| {
                 let id: i64 = row.get(0)?;
                 let embeds_blob: Vec<u8> = row.get(1)?;
                 Ok((id, embeds_blob))
@@ -9131,28 +9935,49 @@ impl ATag {
 
     /// Delete a tag from the database. This will also remove all its associations with files.
     pub fn delete(tag_id: i64) -> Result<usize, String> {
-        let mut conn = open_conn()?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM atags WHERE id=?1)", [tag_id], |row| row.get::<_, bool>(0))
-            .map_err(|e| e.to_string())?
-        {
+        Self::delete_batch(&[tag_id])
+    }
+
+    /// Delete multiple tags and their subtrees in a single transaction.
+    pub fn delete_batch(tag_ids: &[i64]) -> Result<usize, String> {
+        if tag_ids.is_empty() {
             return Ok(0);
         }
-        crate::t_tags::remember_deleted_subtree(&tx, tag_id)?;
-        let file_ids = {
-            let mut stmt = tx
-                .prepare(&format!("{} SELECT DISTINCT ft.file_id FROM afile_tags ft JOIN descendants d ON d.id=ft.tag_id", crate::t_tags::DESCENDANTS))
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![tag_id], |row| row.get::<_, i64>(0))
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
+        let mut conn = open_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut file_ids = std::collections::HashSet::new();
+        let mut deleted = 0usize;
+        for &tag_id in tag_ids {
+            if !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM atags WHERE id=?1)",
+                    [tag_id],
+                    |row| row.get::<_, bool>(0),
+                )
                 .map_err(|e| e.to_string())?
-        };
-        let result = tx
-            .execute("DELETE FROM atags WHERE id = ?1", params![tag_id])
-            .map_err(|e| e.to_string())?;
-        if result > 0 {
+            {
+                continue;
+            }
+            crate::t_tags::remember_deleted_subtree(&tx, tag_id)?;
+            {
+                let mut stmt = tx
+                    .prepare(&format!(
+                        "{} SELECT DISTINCT ft.file_id FROM afile_tags ft JOIN descendants d ON d.id=ft.tag_id",
+                        crate::t_tags::DESCENDANTS
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![tag_id], |row| row.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    file_ids.insert(row.map_err(|e| e.to_string())?);
+                }
+            }
+            deleted += tx
+                .execute("DELETE FROM atags WHERE id = ?1", params![tag_id])
+                .map_err(|e| e.to_string())?;
+        }
+        if deleted > 0 && !file_ids.is_empty() {
             let mut stmt = tx
                 .prepare_cached(
                     "UPDATE afiles
@@ -9167,7 +9992,7 @@ impl ATag {
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(result)
+        Ok(deleted)
     }
 
     /// Rename the node and protect all descendant paths from automatic import.
@@ -10388,7 +11213,18 @@ fn is_corruption_error(err: &str) -> bool {
 }
 
 /// A pooled connection that returns to the global pool on Drop.
-pub(crate) struct PooledConn(Option<(String, Connection)>, t_storage::DbConnectionLease);
+pub(crate) struct PooledConn(
+    Option<(String, Connection)>,
+    t_storage::DbConnectionLease,
+    Arc<crate::metadata::xmp::writeback::QueueNotification>,
+);
+
+impl PooledConn {
+    fn new(entry: (String, Connection), lease: t_storage::DbConnectionLease) -> Self {
+        let notification = crate::metadata::xmp::writeback::observe_queue(&entry.1);
+        Self(Some(entry), lease, notification)
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -10397,6 +11233,9 @@ thread_local! {
 
 impl Drop for PooledConn {
     fn drop(&mut self) {
+        if let Some((path, _)) = &self.0 {
+            self.2.returned(path);
+        }
         #[cfg(test)]
         if TEST_DB_PATH.with(|path| path.borrow().is_some()) {
             return;
@@ -10457,7 +11296,7 @@ pub(crate) fn open_conn() -> Result<PooledConn, String> {
     if let Some(path) = TEST_DB_PATH.with(|path| path.borrow().clone()) {
         let conn = Connection::open(&path).map_err(|e| e.to_string())?;
         setup_conn(&conn)?;
-        return Ok(PooledConn(Some((path, conn)), lease));
+        return Ok(PooledConn::new((path, conn), lease));
     }
     let current_path = t_storage::get_current_db_path()
         .map_err(|e| format!("Failed to get the database file path: {}", e))?;
@@ -10468,12 +11307,12 @@ pub(crate) fn open_conn() -> Result<PooledConn, String> {
         // Only reuse connections pointing to the same DB file
         while let Some((path, conn)) = pool.pop() {
             if path == current_path {
-                return Ok(PooledConn(Some((path, conn)), lease));
+                return Ok(PooledConn::new((path, conn), lease));
             }
             // Stale connection for a different library — drop it
         }
     }
-    Ok(PooledConn(Some(create_conn()?), lease))
+    Ok(PooledConn::new(create_conn()?, lease))
 }
 
 /// create all tables if not exists
@@ -10502,7 +11341,10 @@ pub fn create_db() -> Result<(), String> {
     // Catch page-level corruption that surfaces while the migrations open the db read-write, so
     // the flag is raised and the UI shows the switch-library banner instead of raw errors.
     match create_db_internal() {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            crate::metadata::xmp::writeback::database_changed(&path);
+            Ok(())
+        }
         Err(err) if is_corruption_error(&err) => {
             eprintln!("create_db: database corruption detected for '{}': {}", path, err);
             mark_db_corrupted(&path);
@@ -10641,6 +11483,11 @@ fn create_db_internal() -> Result<(), String> {
             geo_admin1 TEXT,
             geo_admin2 TEXT,
             geo_cc TEXT,
+            e_sublocation TEXT,
+            e_city TEXT,
+            e_state TEXT,
+            e_country TEXT,
+            e_country_code TEXT,
             embeds BLOB,
             last_scan_time INTEGER DEFAULT 0,
             content_identifier TEXT,
@@ -11167,6 +12014,42 @@ mod album_filter_tests {
     }
 
     #[test]
+    fn recently_added_query_uses_insertion_time_and_keeps_other_scope_filters() {
+        let conn = fixture();
+        conn.execute_batch(
+            "ALTER TABLE afolders ADD COLUMN is_excluded_from_search INTEGER DEFAULT 0;
+            ALTER TABLE afiles ADD COLUMN added_at INTEGER DEFAULT 0;
+            UPDATE afiles SET added_at=100 WHERE id=2;
+            UPDATE afiles SET added_at=99 WHERE id=3;
+            UPDATE afiles SET added_at=101 WHERE id IN (6,7);",
+        )
+        .unwrap();
+        let mut params: QueryParams = serde_json::from_value(serde_json::json!({
+            "searchFileName":"","searchFileType":0,"sortType":0,"sortOrder":0,
+            "searchAllSubfolders":"","searchFolder":"","startDate":0,"endDate":0,
+            "calendarSort":0,"make":"","model":"","lensMake":"","lensModel":"",
+            "locationAdmin1":"","locationName":"","isFavorite":false,"rating":-1,
+            "tagId":0,"addedSince":100
+        }))
+        .unwrap();
+        let query = |params: &QueryParams| {
+            let (joins, conditions, values) = AFile::build_search_query_parts(params);
+            let sql = format!(
+                "SELECT a.id FROM afiles a JOIN afolders b ON b.id=a.folder_id {joins}{conditions} ORDER BY a.id"
+            );
+            conn.prepare(&sql)
+                .unwrap()
+                .query_map(params_from_iter(values.iter()), |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(query(&params), vec![2, 7]); // Excluded subfolders stay excluded.
+        params.search_folder = "/photos".into();
+        assert_eq!(query(&params), vec![2]);
+    }
+
+    #[test]
     fn text_search_matches_creator_copyright_and_software() {
         let conn = fixture();
         conn.execute_batch(
@@ -11178,10 +12061,16 @@ mod album_filter_tests {
              ALTER TABLE afiles ADD COLUMN e_artist TEXT;
              ALTER TABLE afiles ADD COLUMN e_copyright TEXT;
              ALTER TABLE afiles ADD COLUMN e_software TEXT;
+             ALTER TABLE afiles ADD COLUMN e_sublocation TEXT;
+             ALTER TABLE afiles ADD COLUMN e_city TEXT;
+             ALTER TABLE afiles ADD COLUMN e_state TEXT;
+             ALTER TABLE afiles ADD COLUMN e_country TEXT;
+             ALTER TABLE afiles ADD COLUMN e_country_code TEXT;
              UPDATE afiles SET e_artist = 'Morgan Rivera' WHERE id IN (6, 7);
              UPDATE afiles SET e_copyright = 'Copyright Night Studio' WHERE id = 8;
              UPDATE afiles SET e_software = 'Photo Editor 5' WHERE id = 10;
-             UPDATE afiles SET e_headline = 'Summer headline' WHERE id = 12;",
+             UPDATE afiles SET e_headline = 'Summer headline' WHERE id = 12;
+             UPDATE afiles SET e_sublocation = 'Fushimi Inari', e_city = 'Kyoto', e_state = 'Kansai', e_country = 'Japan', e_country_code = 'JPN' WHERE id = 2;",
         ).unwrap();
         let mut params: QueryParams = serde_json::from_value(serde_json::json!({
             "searchFileName":"","searchFileType":0,"sortType":0,"sortOrder":0,
@@ -11196,6 +12085,11 @@ mod album_filter_tests {
             ("night studio", vec![8]),
             ("editor 5", vec![10]),
             ("headline", vec![12]),
+            ("fushimi", vec![2]),
+            ("KYOTO", vec![2]),
+            ("kansai", vec![2]),
+            ("japan", vec![2]),
+            ("jpn", vec![2]),
             ("unmatched", vec![]),
         ] {
             params.search_file_name = term.into();
@@ -11210,13 +12104,142 @@ mod album_filter_tests {
     }
 
     #[test]
+    fn iptc_location_update_refreshes_unedited_fields_and_preserves_local_edits_and_failures() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE afiles(
+                id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT, name_pinyin TEXT, size INTEGER,
+                file_type INTEGER, format_label TEXT, created_at INTEGER, modified_at INTEGER, inode INTEGER,
+                taken_date INTEGER, width INTEGER, height INTEGER, duration INTEGER,
+                icc_profile TEXT, color_space TEXT, bit_depth INTEGER,
+                rating INTEGER, e_make TEXT, e_model TEXT, e_lens_make TEXT, e_lens_model TEXT,
+                e_date_time TEXT, e_exposure_bias TEXT, e_exposure_time TEXT, e_f_number TEXT,
+                e_focal_length TEXT, e_iso_speed TEXT, e_flash TEXT, e_orientation INTEGER,
+                e_title TEXT, e_headline TEXT, e_description TEXT, e_artist TEXT, e_copyright TEXT,
+                e_software TEXT, gps_latitude REAL, gps_longitude REAL, gps_altitude REAL,
+                geo_name TEXT, geo_admin1 TEXT, geo_admin2 TEXT, geo_cc TEXT,
+                e_sublocation TEXT, e_city TEXT, e_state TEXT, e_country TEXT, e_country_code TEXT,
+                last_scan_time INTEGER, content_identifier TEXT, media_subtype TEXT,
+                motion_photo_offset INTEGER, metadata_pending INTEGER DEFAULT 0,
+                is_favorite INTEGER DEFAULT 0, culling_flag INTEGER DEFAULT 0, comments TEXT, has_tags INTEGER DEFAULT 0
+             );
+             CREATE TABLE atags(id INTEGER PRIMARY KEY, name TEXT, source TEXT, parent_id INTEGER);
+             CREATE TABLE afile_tags(file_id INTEGER, tag_id INTEGER);
+             INSERT INTO afiles(id, folder_id, name, file_type, e_city, e_country) VALUES(1, 1, 'a.jpg', 1, 'Paris', 'France');",
+        ).unwrap();
+        crate::metadata::xmp::initialize(&conn).unwrap();
+
+        let make_file = |city: Option<&str>, country: Option<&str>| AFile {
+            id: Some(1),
+            folder_id: 1,
+            name: "a.jpg".into(),
+            name_pinyin: Some("a.jpg".into()),
+            size: 100,
+            companion_size: 0,
+            file_type: Some(1),
+            format_label: Some("JPG".into()),
+            created_at: Some(1),
+            modified_at: Some(1),
+            inode: Some(1),
+            taken_date: Some(1),
+            width: Some(100),
+            height: Some(100),
+            duration: Some(0),
+            icc_profile: None,
+            color_space: None,
+            bit_depth: None,
+            is_favorite: None,
+            rating: Some(0),
+            culling_flag: Some(0),
+            rotate: None,
+            comments: None,
+            has_tags: Some(false),
+            has_faces: Some(0),
+            e_make: None,
+            e_model: None,
+            e_lens_make: None,
+            e_lens_model: None,
+            e_date_time: None,
+            e_exposure_bias: None,
+            e_exposure_time: None,
+            e_f_number: None,
+            e_focal_length: None,
+            e_iso_speed: None,
+            e_flash: None,
+            e_orientation: None,
+            e_title: None,
+            e_headline: None,
+            e_description: None,
+            e_artist: None,
+            e_copyright: None,
+            e_software: None,
+            gps_latitude: None,
+            gps_longitude: None,
+            gps_altitude: None,
+            geo_name: None,
+            geo_admin1: None,
+            geo_admin2: None,
+            geo_cc: None,
+            e_sublocation: None,
+            e_city: city.map(str::to_owned),
+            e_state: None,
+            e_country: country.map(str::to_owned),
+            e_country_code: None,
+            file_path: None,
+            album_id: None,
+            album_name: None,
+            has_thumbnail: None,
+            has_collections: None,
+            has_embedding: None,
+            last_scan_time: Some(2),
+            content_identifier: None,
+            media_subtype: None,
+            live_photo_video_id: None,
+            live_photo_video_path: None,
+            album_accessible: true,
+            album_visible: true,
+            motion_photo_offset: None,
+            cloud_only: false,
+            metadata_pending: false,
+        };
+        let read_loc = |conn: &Connection| {
+            conn.query_row("SELECT e_city, e_country FROM afiles WHERE id=1", [], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            }).unwrap()
+        };
+
+        // 1. External edit (Paris -> Lyon) with XMP import off updates unedited field.
+        AFile::update_with_conn(&mut conn, 1, &make_file(Some("Lyon"), Some("France")), false, true).unwrap();
+        assert_eq!(read_loc(&conn), (Some("Lyon".into()), Some("France".into())));
+
+        // 2. Extraction failure preserves last successful values.
+        AFile::update_with_conn(&mut conn, 1, &make_file(None, None), false, false).unwrap();
+        assert_eq!(read_loc(&conn), (Some("Lyon".into()), Some("France".into())));
+
+        // 3. External deletion clears unedited field when extraction succeeds.
+        AFile::update_with_conn(&mut conn, 1, &make_file(None, Some("France")), false, true).unwrap();
+        assert_eq!(read_loc(&conn), (None, Some("France".into())));
+
+        // 4. Local edit and explicit local clear (with dirty bits 4096 / 16384) are preserved.
+        conn.execute("UPDATE afiles SET e_city='Marseille', e_country='' WHERE id=1", []).unwrap();
+        conn.execute(
+            "INSERT INTO axmp_imports(file_id, dirty) VALUES(1, 4096 | 16384)
+             ON CONFLICT(file_id) DO UPDATE SET dirty = excluded.dirty",
+            [],
+        ).unwrap();
+        AFile::update_with_conn(&mut conn, 1, &make_file(Some("Nice"), Some("Italy")), false, true).unwrap();
+        assert_eq!(read_loc(&conn), (Some("Marseille".into()), Some("".into())));
+    }
+
+    #[test]
     fn offline_album_remains_in_all_files_folder_search_and_smart_queries() {
         let conn = fixture();
         conn.execute_batch(
             "ALTER TABLE afolders ADD COLUMN is_excluded_from_search INTEGER DEFAULT 0;
             ALTER TABLE afiles ADD COLUMN is_favorite INTEGER DEFAULT 1;
             ALTER TABLE afiles ADD COLUMN taken_date INTEGER DEFAULT 0;
-            ALTER TABLE afiles ADD COLUMN culling_flag INTEGER DEFAULT 0;",
+            ALTER TABLE afiles ADD COLUMN culling_flag INTEGER DEFAULT 0;
+            ALTER TABLE afiles ADD COLUMN added_at INTEGER DEFAULT 0;",
         )
         .unwrap();
         let before = AFile::get_library_visible_counts_on(&conn).unwrap().all;
@@ -11313,13 +12336,32 @@ mod album_filter_tests {
     }
 
     #[test]
-    fn excluded_paths_match_only_the_first_relative_component() {
-        let excluded = vec!["Exports".to_string(), "客户".to_string()];
-        for path in ["/photos/Exports", "/photos/Exports/nested", "/photos/客户/子目录"] {
-            assert!(Album::path_is_excluded(Path::new("/photos"), &excluded, Path::new(path)));
+    fn excluded_paths_match_exact_relative_folder_subtrees() {
+        let excluded = vec![
+            "Exports".to_string(),
+            "客户".to_string(),
+            "Trip/2024/RAW".to_string(),
+        ];
+        for path in [
+            "/photos/Exports",
+            "/photos/Exports/nested",
+            "/photos/客户/子目录",
+            "/photos/Trip/2024/RAW",
+            "/photos/Trip/2024/RAW/sub/img.cr3",
+        ] {
+            assert!(Album::path_is_excluded(Path::new("/photos"), &excluded, Path::new(path)), "{path}");
         }
-        for path in ["/photos", "/photos/Exports-old", "/photos/Other/Exports", "/other/Exports"] {
-            assert!(!Album::path_is_excluded(Path::new("/photos"), &excluded, Path::new(path)));
+        for path in [
+            "/photos",
+            "/photos/Exports-old",
+            "/photos/Other/Exports",
+            "/other/Exports",
+            "/photos/Trip",
+            "/photos/Trip/2024",
+            "/photos/Trip/2024/RAW-2",
+            "/photos/Other/Trip/2024/RAW",
+        ] {
+            assert!(!Album::path_is_excluded(Path::new("/photos"), &excluded, Path::new(path)), "{path}");
         }
     }
 
@@ -11411,9 +12453,39 @@ mod album_filter_tests {
         assert!(Album::edit(1,"name","",0,0,&[]).is_err());
         assert!(Album::edit(1,"name","",8,0,&[]).is_err());
         assert!(Album::edit(1,"name","",7,200,&[]).is_err());
-        for path in ["", ".", "..", "../sibling", "parent/child", "parent\\child", "/absolute"] {
-            assert!(Album::edit(1,"name","",7,0,&[path.into()]).is_err());
+        for path in ["", ".", "..", "../sibling", "a/../b", "a/./b", "a//b", "trailing/", "parent\\child", "/absolute"] {
+            assert!(Album::edit(1,"name","",7,0,&[path.into()]).is_err(), "{path}");
         }
+        let normalized = Album::normalize_excluded_folders(&[
+            "Trip/2024/RAW".into(),
+            "Trip".into(),
+            "Exports".into(),
+            "Exports".into(),
+        ]).unwrap();
+        assert_eq!(normalized, vec!["Exports", "Trip"]);
+        assert_eq!(
+            Album::normalize_excluded_folders(&["Trip/2024/RAW".into(), "Trip/2024-old".into()]).unwrap(),
+            vec!["Trip/2024-old", "Trip/2024/RAW"]
+        );
+    }
+
+    #[test]
+    fn album_filters_exclude_nested_relative_folders_in_sql_queries() {
+        let mut conn = fixture();
+        conn.execute_batch(
+            "INSERT INTO afolders VALUES (90, 1, '/photos/Trip/2024/RAW'), (91, 1, '/photos/Trip/2024/RAW/Day1'), (92, 1, '/photos/Trip/2024/JPEG');
+             INSERT INTO afiles (id, folder_id, file_type, width, height, live_photo_video_id) VALUES
+               (901, 90, 3, 1000, 1000, NULL),
+               (902, 91, 3, 1000, 1000, NULL),
+               (903, 92, 1, 1000, 1000, NULL);"
+        ).unwrap();
+        let before = visible(&conn);
+        assert!(before.contains(&901) && before.contains(&902) && before.contains(&903));
+        Album::edit_on(&mut conn, 1, "Album", "Description", 7, 0, &["Trip/2024/RAW".into()]).unwrap();
+        let after = visible(&conn);
+        assert!(!after.contains(&901));
+        assert!(!after.contains(&902));
+        assert!(after.contains(&903));
     }
 }
 
@@ -11650,6 +12722,131 @@ mod batch_rename_tests {
                 (2, old.into(), target.into(), "new2".into())];
             assert!(AFile::batch_rename_names_with_conn(&mut conn, &updates).is_err());
             assert_eq!(names(&conn), before);
+        }
+    }
+}
+
+#[cfg(test)]
+mod smart_rule_semantics_tests {
+    use super::*;
+
+    fn condition(field: &str, operator: &str, value: JsonValue) -> Result<(String, Vec<Box<dyn ToSql>>), String> {
+        let rule = SmartRule { id: "test".into(), field: field.into(), operator: operator.into(), value };
+        let mut values = Vec::new();
+        let sql = AFile::build_smart_rule_condition(&rule, &mut Vec::new(), &mut false, &mut values)?;
+        Ok((sql, values))
+    }
+
+    #[test]
+    fn missing_metadata_and_zero_dimensions_have_consistent_semantics() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE afiles(id INTEGER, rating INTEGER, width INTEGER, height INTEGER,
+            e_make TEXT, e_model TEXT, e_lens_make TEXT, e_lens_model TEXT, geo_cc TEXT, geo_admin1 TEXT, geo_name TEXT);
+            INSERT INTO afiles VALUES
+                (1,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+                (2,0,0,0,'Canon',NULL,'Canon',NULL,'JP',NULL,NULL),
+                (3,3,100,100,'Nikon','Z','Nikon','Lens','US','CA','LA'),
+                (4,5,100,0,'Canon','R','Canon','Lens','JP','Tokyo','Tokyo');").unwrap();
+        for (field, operator, value, expected) in [
+            ("rating", "is", serde_json::json!(0), vec![1_i64,2]),
+            ("rating", "is_not", serde_json::json!(0), vec![3,4]),
+            ("rating", "empty", JsonValue::Null, vec![1,2]),
+            ("orientation", "is", serde_json::json!("square"), vec![3]),
+            ("orientation", "is", serde_json::json!("landscape"), vec![]),
+            ("camera", "is_not", serde_json::json!("Canon||R"), vec![1,2,3]),
+            ("lens", "is_not", serde_json::json!("Canon||Lens"), vec![1,2,3]),
+            ("location", "is_not", serde_json::json!("JP||Tokyo||Tokyo"), vec![1,2,3]),
+            ("width", "is", serde_json::json!(100), vec![3,4]),
+        ] {
+            let (sql, values) = condition(field, operator, value).unwrap();
+            let mut stmt = conn.prepare(&format!("SELECT a.id FROM afiles a WHERE {sql} ORDER BY a.id")).unwrap();
+            let actual = stmt.query_map(params_from_iter(values.iter()), |row| row.get::<_,i64>(0))
+                .unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            assert_eq!(actual, expected, "{field} {operator}");
+        }
+    }
+
+    #[test]
+    fn invalid_numbers_ranges_and_relative_overflow_are_rejected() {
+        for (field, operator, value) in [
+            ("width", "is", serde_json::json!(-1)),
+            ("height", "is", serde_json::json!(1.5)),
+            ("duration", "is", serde_json::json!("")),
+            ("rating", "is", serde_json::json!(6)),
+            ("culling", "is", serde_json::json!(3)),
+            ("size", "between", serde_json::json!({})),
+            ("width", "between", serde_json::json!({"min":2000,"max":1000})),
+            ("date_taken", "between", serde_json::json!({"start":20,"end":10})),
+            ("date_taken", "in_last", serde_json::json!({"amount":i64::MAX,"unit":"year"})),
+        ] {
+            assert!(condition(field, operator, value).is_err(), "{field} {operator}");
+        }
+    }
+
+    #[test]
+    fn date_on_and_after_use_local_day_boundaries_and_keep_period_rules() {
+        let chosen = chrono::Local.with_ymd_and_hms(2024, 3, 10, 12, 0, 0).earliest().unwrap().timestamp();
+        let (start, end) = AFile::smart_rule_day_range(chosen).unwrap();
+        assert_eq!(chrono::Local.timestamp_opt(start,0).unwrap().date_naive(), chrono::NaiveDate::from_ymd_opt(2024,3,10).unwrap());
+        assert_eq!(chrono::Local.timestamp_opt(end,0).unwrap().date_naive(), chrono::NaiveDate::from_ymd_opt(2024,3,11).unwrap());
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE afiles(id INTEGER, taken_date INTEGER);").unwrap();
+        for (id, timestamp) in [(1,start-1),(2,start),(3,chosen),(4,end-1),(5,end)] {
+            conn.execute("INSERT INTO afiles VALUES (?,?)", params![id,timestamp]).unwrap();
+        }
+        for (operator, expected) in [("on",vec![2_i64,3,4]),("after",vec![5]),("before",vec![1])] {
+            let (sql, values) = condition("date_taken", operator, serde_json::json!({"value":start})).unwrap();
+            let mut stmt = conn.prepare(&format!("SELECT a.id FROM afiles a WHERE {sql} ORDER BY a.id")).unwrap();
+            let actual = stmt.query_map(params_from_iter(values.iter()), |row| row.get::<_,i64>(0))
+                .unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            assert_eq!(actual, expected, "{operator}");
+        }
+        for period in ["this_week","this_month","this_year"] {
+            assert!(condition("date_taken", "is", serde_json::json!(period)).is_ok());
+        }
+    }
+}
+
+#[cfg(test)]
+mod smart_empty_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn empty_rules_handle_missing_partial_and_multiple_memberships() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE afiles(id INTEGER PRIMARY KEY, e_make TEXT, e_model TEXT,
+                e_lens_make TEXT, e_lens_model TEXT, geo_cc TEXT, geo_admin1 TEXT, geo_name TEXT);
+             CREATE TABLE acollections_files(file_id INTEGER, collection_id INTEGER);
+             INSERT INTO afiles VALUES
+                (1,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+                (2,'','','','','','',''),
+                (3,' ',' ',' ',' ',' ',' ',' '),
+                (4,'Canon',NULL,'Canon',NULL,'JP',NULL,NULL),
+                (5,NULL,'Model',NULL,'Lens',NULL,NULL,'Tokyo'),
+                (6,NULL,NULL,NULL,NULL,NULL,'Tokyo',NULL);
+             INSERT INTO acollections_files VALUES(4,10),(4,20),(5,20);"
+        ).unwrap();
+        for (field, present) in [
+            ("collection", vec![4_i64, 5]),
+            ("camera", vec![4, 5]),
+            ("lens", vec![4, 5]),
+            ("location", vec![4, 5, 6]),
+        ] {
+            for operator in ["empty", "not_empty"] {
+                // Empty operators must not require a picker value, nor use a stale one.
+                for value in [JsonValue::Null, serde_json::json!(123)] {
+                    let rule = SmartRule { id: "test".into(), field: field.into(), operator: operator.into(), value };
+                    let mut values = Vec::new();
+                    let condition = AFile::build_smart_rule_condition(&rule, &mut Vec::new(), &mut false, &mut values).unwrap();
+                    assert!(values.is_empty());
+                    let mut stmt = conn.prepare(&format!("SELECT a.id FROM afiles a WHERE {condition} ORDER BY a.id")).unwrap();
+                    let actual = stmt.query_map([], |row| row.get::<_, i64>(0)).unwrap()
+                        .collect::<Result<Vec<_>, _>>().unwrap();
+                    let expected: Vec<i64> = (1..=6).filter(|id| present.contains(id) == (operator == "not_empty")).collect();
+                    assert_eq!(actual, expected, "{field} {operator}");
+                }
+            }
         }
     }
 }
@@ -11997,6 +13194,55 @@ mod file_refresh_policy_tests {
             .at = std::time::Instant::now() - Duration::from_secs(31);
         assert_eq!(recent_refresh_failure(&key, "v2"), None);
     }
+
+    #[test]
+    fn stable_metadata_extraction_retries_after_stat_revalidation_and_transient_reads() {
+        // First read sees stale pre-open version (SMB stat cache), second read stabilizes.
+        let mut versions = ["v1", "v2", "v2", "v2"].into_iter();
+        let mut attempts = 0usize;
+        let value = AFile::extract_with_stability(
+            || versions.next().unwrap_or("v2").to_string(),
+            || {
+                attempts += 1;
+                Ok(attempts)
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(value, 2);
+        assert_eq!(attempts, 2);
+
+        // Transient mid-replace IO error retries and succeeds on next attempt.
+        let mut attempts = 0usize;
+        let value = AFile::extract_with_stability(
+            || "v1".to_string(),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err("Resource temporarily unavailable".into())
+                } else {
+                    Ok("recovered")
+                }
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(value, "recovered");
+        assert_eq!(attempts, 2);
+
+        // Continuously changing source still fails after max attempts.
+        let mut seq = 0usize;
+        let err = AFile::extract_with_stability(
+            || {
+                seq += 1;
+                format!("v{seq}")
+            },
+            || Ok(()),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(err, "Source changed during metadata extraction");
+    }
 }
 
 #[cfg(test)]
@@ -12180,6 +13426,755 @@ mod multi_tag_filter_tests {
             let mut stmt = conn.prepare(&format!("SELECT a.id FROM afiles a JOIN afolders b ON b.id=a.folder_id {joins}{conditions} ORDER BY a.id")).unwrap();
             let actual = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| row.get::<_,i64>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
             assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod browser_filter_tests {
+    use super::*;
+
+    #[test]
+    fn rating_comparisons() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE afiles(id INTEGER, rating INTEGER); CREATE TABLE atags(id INTEGER, parent_id INTEGER);
+            CREATE TABLE afile_tags(file_id INTEGER, tag_id INTEGER);
+            INSERT INTO afiles VALUES(1,0),(2,3),(3,4),(4,5);
+            INSERT INTO atags VALUES(10,NULL),(11,10),(20,NULL);
+            INSERT INTO afile_tags VALUES(2,11),(3,10),(3,20),(4,20);").unwrap();
+        let count = |filters: BrowserFilters| {
+            let mut conditions = Vec::new();
+            AFile::append_browser_filters(&filters, &mut conditions);
+            conn.query_row(&format!("SELECT COUNT(*) FROM afiles a WHERE {}", conditions.join(" AND ")), [], |row| row.get::<_, i64>(0)).unwrap()
+        };
+        for (op, expected) in [("gte", 2), ("eq", 1), ("lte", 3)] {
+            assert_eq!(count(BrowserFilters { rating: Some(4), rating_op: op.into(), ..Default::default() }), expected);
+        }
+    }
+
+    #[test]
+    fn filters_intersect_and_untagged_uses_membership() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE afiles(id INTEGER, is_favorite INTEGER, rating INTEGER, culling_flag INTEGER);
+            CREATE TABLE afile_tags(file_id INTEGER, tag_id INTEGER);
+            INSERT INTO afiles VALUES(1,1,0,1),(2,1,0,1),(3,0,0,1),(4,1,5,1);
+            INSERT INTO afile_tags VALUES(2,10);").unwrap();
+        let filters = BrowserFilters { favorite: Some(1), rating: Some(0), culling: Some(1), tags: Some(0), ..Default::default() };
+        let mut conditions = Vec::new();
+        AFile::append_browser_filters(&filters, &mut conditions);
+        let sql = format!("SELECT a.id FROM afiles a WHERE {}", conditions.join(" AND "));
+        let ids = conn.prepare(&sql).unwrap().query_map([], |row| row.get::<_, i64>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(ids, vec![1]);
+        conditions.clear();
+        AFile::append_browser_filters(&BrowserFilters::default(), &mut conditions);
+        assert!(conditions.is_empty());
+        AFile::append_browser_filters(&BrowserFilters { rating: Some(-2), ..Default::default() }, &mut conditions);
+        let sql = format!("SELECT COUNT(*) FROM afiles a WHERE {}", conditions.join(" AND "));
+        assert_eq!(conn.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod synchronized_group_sort_tests {
+    use super::*;
+
+    #[test]
+    fn group_direction_follows_item_direction_without_changing_group_basis() {
+        for group in [GROUP_BY_DATE_DAY, GROUP_BY_DATE_MONTH, GROUP_BY_DATE_YEAR, GROUP_BY_FOLDER_PATH,
+            GROUP_BY_RATING, GROUP_BY_FILE_TYPE, GROUP_BY_CULLING, GROUP_BY_LOCATION, GROUP_BY_CAMERA, GROUP_BY_LENS] {
+            let asc = AFile::synchronized_group_order(group, 0, 0, 0, 0);
+            let desc = AFile::synchronized_group_order(group, 0, 0, 0, 1);
+            assert_ne!(asc, desc, "group {group}");
+            assert!(asc.contains("ASC"), "{asc}");
+            assert!(desc.contains("DESC"), "{desc}");
+        }
+        assert!(AFile::synchronized_group_order(GROUP_BY_FOLDER_PATH, 3, 0, 0, 0).contains("MAX(group_sort) ASC"));
+        assert!(AFile::synchronized_group_order(GROUP_BY_CAMERA, 0, 0, 2, 1).contains("COUNT(*) DESC"));
+    }
+
+    #[test]
+    fn group_order_applies_to_real_sqlite_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE grouped(group_id TEXT, label TEXT, group_sort TEXT);
+             INSERT INTO grouped VALUES
+                ('folder-b', 'B', '2'),
+                ('folder-a', 'A', '1'),
+                ('5', 'Five', '5'),
+                ('1', 'One', '1'),
+                ('unknown-camera', 'Unknown', '0'),
+                ('Canon', 'Canon', '2'),
+                ('Sony', 'Sony', '1');"
+        ).unwrap();
+
+        let ids = |group_by: i64, folder_sort: i64, category_sort: i64, sort_order: i64, scope: &str| {
+            let order = AFile::synchronized_group_order(group_by, folder_sort, 0, category_sort, sort_order);
+            let sql = format!("SELECT group_id FROM grouped WHERE {scope} GROUP BY group_id, label ORDER BY {order}");
+            conn.prepare(&sql).unwrap()
+                .query_map([], |row| row.get::<_, String>(0)).unwrap()
+                .collect::<Result<Vec<_>, _>>().unwrap()
+        };
+
+        assert_eq!(ids(GROUP_BY_FOLDER_PATH, 2, 0, 0, "group_id LIKE 'folder-%'"), vec!["folder-a", "folder-b"]);
+        assert_eq!(ids(GROUP_BY_FOLDER_PATH, 2, 0, 1, "group_id LIKE 'folder-%'"), vec!["folder-b", "folder-a"]);
+        assert_eq!(ids(GROUP_BY_RATING, 0, 0, 0, "group_id IN ('1','5')"), vec!["1", "5"]);
+        assert_eq!(ids(GROUP_BY_RATING, 0, 0, 1, "group_id IN ('1','5')"), vec!["5", "1"]);
+        assert_eq!(ids(GROUP_BY_CAMERA, 0, 0, 0, "group_id IN ('Canon','Sony','unknown-camera')"), vec!["Sony", "Canon", "unknown-camera"]);
+        assert_eq!(ids(GROUP_BY_CAMERA, 0, 0, 1, "group_id IN ('Canon','Sony','unknown-camera')"), vec!["Canon", "Sony", "unknown-camera"]);
+    }
+}
+
+#[cfg(test)]
+mod scoped_image_search_tests {
+    use super::*;
+
+    #[test]
+    fn scope_restricts_embedding_candidates_including_empty_scope() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE afiles(id INTEGER, embeds BLOB); INSERT INTO afiles VALUES(1,x'00'),(2,x'00'),(3,x'00');").unwrap();
+        for (scope, expected) in [(Some(&[1_i64, 3][..]), vec![1, 3]), (Some(&[][..]), vec![])] {
+            let (clause, scope_json): (String, Option<String>) = AFile::image_search_scope_condition(scope).unwrap();
+            let sql = format!("SELECT a.id FROM afiles a WHERE a.embeds IS NOT NULL{clause} ORDER BY a.id");
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let ids = stmt.query_map(rusqlite::params_from_iter(scope_json.iter()), |row| row.get::<_, i64>(0))
+                .unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(ids, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod album_relink_tests {
+    use super::*;
+    struct Catalog {
+        dir: PathBuf,
+        conn: rusqlite::Connection,
+        old: String,
+        target: String,
+    }
+    impl Drop for Catalog {
+        fn drop(&mut self) {
+            if let Ok(empty) = rusqlite::Connection::open_in_memory() {
+                drop(std::mem::replace(&mut self.conn, empty));
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Catalog {
+        fn apply(&mut self) -> Result<(), String> {
+            let locations = Album::relink_locations(&self.conn, 1, &self.old)?;
+            let target = t_utils::validate_relink_location(&self.old, &self.target, &locations)?;
+            Album::apply_relink(&mut self.conn, 1, &self.old, target.to_str().unwrap(), &locations)
+        }
+
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("lap-relink-{}", uuid::Uuid::new_v4()));
+            let old = dir.join("offline").to_str().unwrap().to_owned();
+            let target = dir.join("new");
+            fs::create_dir_all(target.join("child")).unwrap();
+            fs::write(target.join("same.jpg"), b"123").unwrap();
+            fs::write(target.join("child/changed.jpg"), b"12345").unwrap();
+            let conn = rusqlite::Connection::open(dir.join("catalog.db")).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON;
+                CREATE TABLE albums(id INTEGER PRIMARY KEY,path TEXT UNIQUE);
+                CREATE TABLE afolders(id INTEGER PRIMARY KEY,album_id INTEGER REFERENCES albums(id) ON DELETE CASCADE,path TEXT,name TEXT,inode INTEGER);
+                CREATE TABLE afiles(id INTEGER PRIMARY KEY,folder_id INTEGER REFERENCES afolders(id) ON DELETE CASCADE,name TEXT,size INTEGER,rating INTEGER,comments TEXT,inode INTEGER);
+                CREATE TABLE tags(file_id INTEGER REFERENCES afiles(id) ON DELETE CASCADE,tag TEXT);
+                CREATE TABLE collections(file_id INTEGER REFERENCES afiles(id) ON DELETE CASCADE,collection TEXT);").unwrap();
+            conn.execute("INSERT INTO albums VALUES(1,?1)", [&old])
+                .unwrap();
+            conn.execute("INSERT INTO afolders(id,album_id,path,name) VALUES(10,1,?1,'offline')", [&old])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO afolders(id,album_id,path,name) VALUES(11,1,?1,'child')",
+                [Path::new(&old).join("child").to_str().unwrap()],
+            )
+            .unwrap();
+            conn.execute_batch("INSERT INTO afiles(id,folder_id,name,size,rating,comments) VALUES(100,10,'same.jpg',3,5,'keep'),(101,11,'changed.jpg',3,4,'changed'),(102,11,'missing.jpg',4,3,'missing');
+                INSERT INTO tags VALUES(102,'important'); INSERT INTO collections VALUES(100,'archive');").unwrap();
+            Self {
+                dir,
+                conn,
+                old,
+                target: target.to_str().unwrap().to_owned(),
+            }
+        }
+    }
+    #[test]
+    fn relink_invalidates_old_inodes_before_scanning_another_filesystem() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_DB_PATH.with(|path| path.replace(None));
+            }
+        }
+        let mut c = Catalog::new();
+        let inode = t_utils::FileInfo::new(&c.target).unwrap().inode as i64;
+        assert_ne!(inode, 0);
+        c.conn
+            .execute("UPDATE afolders SET inode=?1 WHERE id=11", [inode])
+            .unwrap();
+        c.conn.execute("UPDATE afiles SET inode=123", []).unwrap();
+        c.conn
+            .execute(
+                "INSERT INTO afolders(id,album_id,path,name,inode) VALUES(12,1,?1,'legacy',?2)",
+                params![c.dir.join("legacy").to_str().unwrap(), inode],
+            )
+            .unwrap();
+        c.apply().unwrap();
+        assert_eq!(
+            c.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM afolders WHERE inode IS NOT NULL",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            c.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM afiles WHERE inode IS NOT NULL",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        TEST_DB_PATH
+            .with(|path| path.replace(Some(c.dir.join("catalog.db").to_str().unwrap().to_owned())));
+        let _reset = Reset;
+        let target = fs::canonicalize(&c.target).unwrap();
+        assert!(
+            AFolder::migrate_path_by_inode(1, target.to_str().unwrap(), Some(inode))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            c.conn
+                .query_row("SELECT COUNT(*) FROM afiles", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            c.conn
+                .query_row("SELECT tag FROM tags WHERE file_id=102", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "important"
+        );
+    }
+
+    #[test]
+    fn relink_commit_rechecks_catalog_changes_without_touching_the_filesystem() {
+        let mut c = Catalog::new();
+        let locations = Album::relink_locations(&c.conn, 1, &c.old).unwrap();
+        let target = t_utils::validate_relink_location(&c.old, &c.target, &locations).unwrap();
+        c.conn
+            .execute(
+                "INSERT INTO albums VALUES(2,?1)",
+                [target.to_str().unwrap()],
+            )
+            .unwrap();
+        assert_eq!(
+            Album::apply_relink(&mut c.conn, 1, &c.old, target.to_str().unwrap(), &locations)
+                .unwrap_err(),
+            "album.relink.errors.changed"
+        );
+        assert_eq!(
+            c.conn
+                .query_row("SELECT path FROM albums WHERE id=1", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            c.old
+        );
+        c.conn.execute("DELETE FROM albums WHERE id=2", []).unwrap();
+        // Losing access after preflight must not trigger a filesystem probe under commit locks.
+        fs::remove_dir_all(&target).unwrap();
+        Album::apply_relink(&mut c.conn, 1, &c.old, target.to_str().unwrap(), &locations).unwrap();
+        assert_eq!(
+            c.conn
+                .query_row("SELECT path FROM albums WHERE id=1", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            target.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn relink_checks_offline_catalog_and_preserves_identities_and_missing_metadata() {
+        let mut c = Catalog::new();
+        let catalog = Album::relink_catalog(&c.conn, 1, &c.old, true).unwrap();
+        assert_eq!(catalog.files, 3); assert_eq!(catalog.folders, 2); assert_eq!(catalog.size, 10);
+        assert_eq!(catalog.entries.len(), 3);
+        let before: Vec<(i64, i64, String, i64, String)> = c
+            .conn
+            .prepare("SELECT id,folder_id,name,rating,comments FROM afiles ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        c.apply().unwrap();
+        let after: Vec<(i64, i64, String, i64, String)> = c
+            .conn
+            .prepare("SELECT id,folder_id,name,rating,comments FROM afiles ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(before, after);
+        let path: String = c
+            .conn
+            .query_row("SELECT path FROM afolders WHERE id=11", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            Path::new(&path),
+            fs::canonicalize(&c.target).unwrap().join("child")
+        );
+        assert_eq!(
+            c.conn
+                .query_row("SELECT tag FROM tags WHERE file_id=102", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "important"
+        );
+        assert_eq!(
+            c.conn
+                .query_row(
+                    "SELECT collection FROM collections WHERE file_id=100",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "archive"
+        );
+        assert!(!Path::new(&c.old).exists());
+        assert_eq!(
+            fs::read(Path::new(&c.target).join("same.jpg")).unwrap(),
+            b"123"
+        );
+    }
+    #[test]
+    fn relink_catalog_reads_100_000_rows_into_one_path_index() {
+        let c = Catalog::new();
+        c.conn.execute_batch("WITH RECURSIVE n(id) AS (SELECT 1000 UNION ALL SELECT id+1 FROM n WHERE id<100999) INSERT INTO afiles(id,folder_id,name,size,rating,comments) SELECT id,10,printf('image-%d.jpg',id),1,0,'' FROM n;").unwrap();
+        let catalog = Album::relink_catalog(&c.conn, 1, &c.old, true).unwrap();
+        assert_eq!(catalog.files, 100003);
+        assert_eq!(catalog.entries.len(), 100003);
+    }
+
+    #[test]
+    fn mixed_historical_roots_are_missing_and_preserved_during_relink() {
+        let mut c = Catalog::new();
+        let legacy = c.dir.join("legacy").to_str().unwrap().to_owned();
+        c.conn.execute("INSERT INTO afolders(id,album_id,path,name) VALUES(12,1,?1,'legacy')", [&legacy]).unwrap();
+        c.conn.execute("INSERT INTO afiles(id,folder_id,name,size,rating,comments) VALUES(103,12,'same.jpg',3,5,'historic metadata')", []).unwrap();
+        c.conn.execute("INSERT INTO afolders(id,album_id,path,name) VALUES(13,1,?1,'duplicate root')", [format!("{}{}", c.old, std::path::MAIN_SEPARATOR)]).unwrap();
+        c.conn.execute("INSERT INTO afiles(id,folder_id,name,size,rating,comments) VALUES(104,13,'same.jpg',3,4,'duplicate metadata')", []).unwrap();
+        let catalog = Album::relink_catalog(&c.conn, 1, &c.old, true).unwrap();
+        assert_eq!(catalog.files, 5);
+        assert_eq!(catalog.unmatched, 1);
+        assert_eq!(catalog.entries[Path::new("same.jpg")].len(), 2);
+        c.apply().unwrap();
+        assert_eq!(c.conn.query_row("SELECT path FROM afolders WHERE id=12", [], |r| r.get::<_,String>(0)).unwrap(), legacy);
+        assert_eq!(c.conn.query_row("SELECT comments FROM afiles WHERE id=103", [], |r| r.get::<_,String>(0)).unwrap(), "historic metadata");
+        assert_eq!(c.conn.query_row("SELECT COUNT(*) FROM afiles", [], |r| r.get::<_,i64>(0)).unwrap(), 5);
+    }
+
+    #[test]
+    fn root_folder_migration_updates_the_album_root_in_the_same_transaction() {
+        let mut c = Catalog::new();
+        let renamed = c.dir.join("renamed").to_str().unwrap().to_owned();
+        AFolder::apply_path_migrations(&mut c.conn, 1, vec![(c.old.clone(), renamed.clone())]).unwrap();
+        let album: String = c.conn.query_row("SELECT path FROM albums WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(album, renamed);
+        assert_eq!(c.conn.query_row("SELECT COUNT(*) FROM afiles", [], |r| r.get::<_,i64>(0)).unwrap(), 3);
+    }
+
+    #[test]
+    fn relink_preserves_outside_records_without_guessing_the_root() {
+        let mut c = Catalog::new();
+        let renamed = c.dir.join("renamed");
+        c.conn.execute("UPDATE afolders SET path=?1 WHERE id=10", [renamed.to_str().unwrap()]).unwrap();
+        c.conn.execute("UPDATE afolders SET path=?1 WHERE id=11", [renamed.join("child").to_str().unwrap()]).unwrap();
+        let catalog = Album::relink_catalog(&c.conn, 1, &c.old, true).unwrap();
+        assert_eq!(catalog.unmatched, 3);
+        assert!(catalog.entries.is_empty());
+        c.apply().unwrap();
+        assert_eq!(c.conn.query_row("SELECT path FROM afolders WHERE id=10", [], |r| r.get::<_,String>(0)).unwrap(), renamed.to_str().unwrap());
+        assert_eq!(c.conn.query_row("SELECT COUNT(*) FROM afiles", [], |r| r.get::<_,i64>(0)).unwrap(), 3);
+    }
+
+    #[test]
+    fn relink_rejects_overlap_inaccessible_and_stale_locations() {
+        let c = Catalog::new();
+        assert!(Album::relink_locations(&c.conn, 1, "stale").is_err());
+        assert!(t_utils::validate_relink_location(&c.old, &c.old, &[]).is_err());
+        c.conn
+            .execute(
+                "INSERT INTO albums VALUES(2,?1)",
+                [Path::new(&c.target).join("child").to_str().unwrap()],
+            )
+            .unwrap();
+        assert!(t_utils::validate_relink_location(
+            &c.old,
+            &c.target,
+            &Album::relink_locations(&c.conn, 1, &c.old).unwrap()
+        )
+        .unwrap_err()
+        .contains("album.relink.errors.overlap"));
+        c.conn.execute("DELETE FROM albums WHERE id=2", []).unwrap();
+        assert!(t_utils::validate_relink_location(
+            &c.old,
+            Path::new(&c.target).join("child").to_str().unwrap(),
+            &[],
+        )
+        .is_ok());
+    }
+    #[test]
+    fn relink_rolls_back_all_folder_updates_when_a_later_update_fails() {
+        let mut c = Catalog::new();
+        c.conn.execute_batch("CREATE TRIGGER reject_relink BEFORE UPDATE OF path ON afolders WHEN OLD.id=11 BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        assert!(c.apply().is_err());
+        let root: String = c
+            .conn
+            .query_row("SELECT path FROM afolders WHERE id=10", [], |r| r.get(0))
+            .unwrap();
+        let album: String = c
+            .conn
+            .query_row("SELECT path FROM albums WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(root, c.old);
+        assert_eq!(album, c.old);
+    }
+}
+
+#[cfg(test)]
+mod capture_date_tests {
+    use super::*;
+
+    struct Photo {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+    impl Drop for Photo {
+        fn drop(&mut self) {
+            TEST_DB_PATH.with(|path| path.replace(None));
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+    impl Photo {
+        fn new(original: Option<&str>, digitized: Option<&str>, modified: Option<&str>) -> Self {
+            let dir = std::env::temp_dir().join(format!("lap-capture-date-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("developed.jpg");
+            image::RgbImage::new(2, 2).save(&path).unwrap();
+            let fields: Vec<_> = [(Tag::DateTimeOriginal, original), (Tag::DateTimeDigitized, digitized), (Tag::DateTime, modified)]
+                .into_iter().filter_map(|(tag, date)| date.map(|date| exif::Field {
+                    tag, ifd_num: In::PRIMARY, value: Value::Ascii(vec![date.as_bytes().to_vec()]),
+                })).collect();
+            if !fields.is_empty() {
+                let mut writer = exif::experimental::Writer::new();
+                for field in &fields { writer.push_field(field); }
+                let mut tiff = std::io::Cursor::new(Vec::new());
+                writer.write(&mut tiff, true).unwrap();
+                let tiff = tiff.into_inner();
+                let jpeg = fs::read(&path).unwrap();
+                let mut output = jpeg[..2].to_vec();
+                output.extend_from_slice(&[0xff, 0xe1]);
+                output.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+                output.extend_from_slice(b"Exif\0\0");
+                output.extend_from_slice(&tiff);
+                output.extend_from_slice(&jpeg[2..]);
+                fs::write(&path, output).unwrap();
+            }
+            Self { dir, path }
+        }
+    }
+
+    #[test]
+    fn capture_dates_match_for_scan_import_and_native_refresh() {
+        let original = "2020:01:02 03:04:05";
+        let digitized = "2021:02:03 04:05:06";
+        let modified = "2026:12:01 08:00:00";
+        for (original, digitized, modify, expected) in [
+            (Some(original), Some(digitized), Some(modified), Some(original)),
+            (None, Some(digitized), Some(modified), Some(digitized)),
+            (Some("invalid"), Some(digitized), Some(modified), Some(digitized)),
+            (None, None, Some(modified), Some(modified)),
+            (None, None, None, None),
+        ] {
+            let photo = Photo::new(original, digitized, modify);
+            let path = photo.path.to_str().unwrap();
+            let file = AFile::new(0, path, 1).unwrap();
+            let taken = expected.and_then(t_utils::meta_date_to_timestamp)
+                .or_else(|| t_utils::FileInfo::new(path).unwrap().modified);
+            assert_eq!(file.e_date_time.as_deref(), expected);
+            assert_eq!(file.taken_date, taken);
+            assert_eq!(AFile::native_capture_date(path, 1, None).unwrap(), (file.e_date_time.clone(), taken));
+            assert_eq!(Some(AFile::capture_timestamp_with_raw_info(path, 1, None).unwrap()), taken);
+        }
+    }
+
+    #[test]
+    fn capture_date_prefers_backend_original_over_native_create_date_and_preserves_raw_timestamp() {
+        let photo = Photo::new(None, Some("2021:02:03 04:05:06"), Some("2026:12:01 08:00:00"));
+        let exif = t_image::read_exif_permissive(photo.path.to_str().unwrap());
+        let header = fs::read(&photo.path).unwrap();
+        let original = "2020:01:02 03:04:05";
+        let deep = crate::metadata::embedded::Metadata { date: Some(original.into()), ..Default::default() };
+        let taken = t_utils::meta_date_to_timestamp(original).unwrap();
+        assert_eq!(AFile::photo_capture_date(&exif, Some(&header), &deep, None, Some(1)), (Some(original.into()), Some(taken)));
+        let selected = AFile::photo_capture_date(&exif, Some(&header), &Default::default(), Some(taken), Some(1));
+        assert_eq!(selected.1, Some(taken));
+        assert_eq!(selected.0.as_deref().and_then(t_utils::meta_date_to_timestamp), Some(taken));
+        let deep = crate::metadata::embedded::read(&photo.path);
+        assert_eq!(deep.digitized_date.as_deref().and_then(t_utils::meta_date_to_timestamp), t_utils::meta_date_to_timestamp("2021:02:03 04:05:06"));
+        let raw_info = t_libraw::RawInfo {
+            dimensions: Some((2, 2)),
+            meta: t_libraw::RawMeta {
+                make: None, model: None, software: None, artist: None, description: None,
+                timestamp: Some(taken), iso_speed: None, shutter: None, aperture: None,
+                focal_len: None, flash_used: None, lens_make: None, lens_model: None,
+            },
+        };
+        let path = photo.path.to_str().unwrap();
+        let file = AFile::new_with_raw_info(0, path, 3, Some(raw_info.clone())).unwrap();
+        assert_eq!(AFile::native_capture_date(path, 3, Some(&raw_info)).unwrap(), (file.e_date_time, file.taken_date));
+        assert_eq!(AFile::capture_timestamp_with_raw_info(path, 3, Some(&raw_info)).unwrap(), taken);
+    }
+
+    #[test]
+    fn explicit_refresh_repairs_saved_dates_without_losing_catalog_edits() {
+        let original = "2020:01:02 03:04:05";
+        let exported = "2026:12:01 08:00:00";
+        let photo = Photo::new(None, Some(original), Some(exported));
+        TEST_DB_PATH.with(|path| path.replace(Some(photo.dir.join("catalog.db").to_str().unwrap().to_owned())));
+        create_db_internal().unwrap();
+        let conn = open_conn().unwrap();
+        conn.execute("INSERT INTO albums(id,name,path) VALUES(910627,'fixture',?1)", [photo.dir.to_str().unwrap()]).unwrap();
+        let folder = AFolder::add_to_db(910627, photo.dir.to_str().unwrap()).unwrap();
+        let mut old = AFile::new(folder.id.unwrap(), photo.path.to_str().unwrap(), 1).unwrap();
+        old.e_date_time = Some(exported.into());
+        old.taken_date = t_utils::meta_date_to_timestamp(exported);
+        old.rating = Some(4);
+        old.is_favorite = Some(true);
+        old.comments = Some("Keep this comment".into());
+        old.insert().unwrap();
+        let id = AFile::fetch(folder.id.unwrap(), photo.path.to_str().unwrap()).unwrap().unwrap().id.unwrap();
+        conn.execute_batch("INSERT INTO atags(id,name) VALUES(910627,'keep');
+            INSERT INTO acollections(id,name,created_at,updated_at) VALUES(910627,'keep',0,0);").unwrap();
+        conn.execute("INSERT INTO afile_tags(file_id,tag_id) VALUES(?1,910627)", [id]).unwrap();
+        conn.execute("INSERT INTO acollections_files(collection_id,file_id,added_at) VALUES(910627,?1,0)", [id]).unwrap();
+        let refreshed = AFile::refresh_metadata(id, true).unwrap();
+        assert!(!refreshed.skipped);
+        assert_eq!(refreshed.file.id, Some(id));
+        assert_eq!(refreshed.file.e_date_time.as_deref(), Some(original));
+        assert_eq!(refreshed.file.taken_date, t_utils::meta_date_to_timestamp(original));
+        assert_eq!(refreshed.file.rating, Some(4));
+        assert_eq!(refreshed.file.is_favorite, Some(true));
+        assert_eq!(refreshed.file.comments.as_deref(), Some("Keep this comment"));
+        for table in ["afile_tags", "acollections_files"] {
+            assert_eq!(conn.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE file_id=?1"), [id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn edited_capture_date_and_gps_survive_xmp_save_and_explicit_refresh() {
+        struct RestoreImport(bool);
+        impl Drop for RestoreImport {
+            fn drop(&mut self) {
+                crate::metadata::xmp::set_xmp_import_enabled(self.0);
+            }
+        }
+        let _restore = RestoreImport(crate::metadata::xmp::is_xmp_import_enabled());
+
+        for (import_enabled, exif_date) in [(true, None), (false, None), (false, Some("2020:01:02 03:04:05"))] {
+            crate::metadata::xmp::set_xmp_import_enabled(import_enabled);
+            let photo = Photo::new(None, exif_date, None);
+            TEST_DB_PATH.with(|path| path.replace(Some(photo.dir.join("catalog.db").to_str().unwrap().to_owned())));
+            create_db_internal().unwrap();
+            let conn = open_conn().unwrap();
+            conn.execute("INSERT INTO albums(id,name,path) VALUES(910628,'fixture',?1)", [photo.dir.to_str().unwrap()]).unwrap();
+            let folder = AFolder::add_to_db(910628, photo.dir.to_str().unwrap()).unwrap();
+            let file = AFile::new(folder.id.unwrap(), photo.path.to_str().unwrap(), 1).unwrap();
+            file.insert().unwrap();
+            let id = AFile::fetch(folder.id.unwrap(), photo.path.to_str().unwrap()).unwrap().unwrap().id.unwrap();
+
+            let edited = "2026:12:11 23:34:07";
+            let edited_ts = t_utils::meta_date_to_timestamp(edited).unwrap();
+            conn.execute(
+                "UPDATE afiles SET e_date_time=?1, taken_date=?2, gps_latitude=35.6762, gps_longitude=139.6503 WHERE id=?3",
+                params![edited, edited_ts, id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO axmp_imports(file_id, dirty) VALUES(?1, ?2)
+                 ON CONFLICT(file_id) DO UPDATE SET dirty = dirty | excluded.dirty",
+                params![id, crate::metadata::schema::CAPTURE_DATE_BIT | crate::metadata::schema::GPS_BIT],
+            ).unwrap();
+
+            assert_eq!(crate::metadata::xmp::save_batch(&conn, &[id]).saved_ids, vec![id]);
+
+            let refreshed = AFile::refresh_metadata(id, true).unwrap();
+            assert_eq!(
+                refreshed.file.e_date_time.as_deref(),
+                Some(edited),
+                "import_enabled={import_enabled}: e_date_time lost after save + refresh"
+            );
+            assert_eq!(
+                refreshed.file.taken_date,
+                Some(edited_ts),
+                "import_enabled={import_enabled}: taken_date lost after save + refresh"
+            );
+            assert!(
+                (refreshed.file.gps_latitude.unwrap() - 35.6762).abs() < 1e-4,
+                "import_enabled={import_enabled}: gps_latitude lost after save + refresh"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod scan_test_support {
+    use super::*;
+
+    pub struct Catalog(pub PathBuf);
+    impl Catalog {
+        pub fn new() -> Self {
+            let fixture = Self(std::env::temp_dir().join(format!("lap-directory-scan-{}", uuid::Uuid::new_v4())));
+            fs::create_dir_all(&fixture.0).unwrap();
+            TEST_DB_PATH.with(|path| path.replace(Some(fixture.0.join("catalog.db").to_str().unwrap().to_owned())));
+            create_db_internal().unwrap();
+            fixture
+        }
+
+        pub fn album(&self, name: &str, scan_immediately: bool) -> (Album, AFolder) {
+            let path = self.0.join(name);
+            fs::create_dir_all(&path).unwrap();
+            let path = path.to_str().unwrap();
+            let album = Album::add_album_to_db(path).unwrap();
+            let id = album.id.unwrap();
+            Album::edit(id, name, "", 7, 0, &[]).unwrap();
+            if !scan_immediately { FolderScanState::defer_album(id, path).unwrap(); }
+            (Album::get_album_by_id(id).unwrap(), AFolder::add_to_db(id, path).unwrap())
+        }
+    }
+    impl Drop for Catalog {
+        fn drop(&mut self) {
+            TEST_DB_PATH.with(|path| path.replace(None));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod directory_scan_tests {
+    use super::*;
+    use super::scan_test_support::Catalog;
+
+    #[test]
+    fn migrations_26_27_preserve_legacy_counts_until_backfill_and_ignore_new_folders() {
+        let fixture = Catalog::new();
+        let (album, root) = fixture.album("legacy", true);
+        let id = album.id.unwrap();
+        let child_path = fixture.0.join("legacy/child");
+        fs::create_dir(&child_path).unwrap();
+        let child = AFolder::add_to_db(id, child_path.to_str().unwrap()).unwrap();
+        let conn = open_conn().unwrap();
+        conn.execute("UPDATE albums SET last_scan_time=123,skipped_count=95,skipped_size=950,failed_count=2,failed_size=20 WHERE id=?1", [id]).unwrap();
+        for column in ["skipped_count", "skipped_size", "failed_count", "failed_size"] {
+            conn.execute(&format!("ALTER TABLE folder_scan_state DROP COLUMN {column}"), []).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version=25;").unwrap();
+        crate::t_migration::check_and_migrate(&conn).unwrap();
+        crate::t_migration::check_and_migrate(&conn).unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 28);
+        let history = FolderScanCounts { skipped_count: 95, skipped_size: 950, failed_count: 2, failed_size: 20 };
+        assert_eq!(FolderScanState::album_counts(id).unwrap(), history);
+        assert_eq!(FolderScanState::directory_scan_failed(root.id.unwrap()).unwrap(), Some(false));
+        let current = FolderScanCounts { skipped_count: 1, skipped_size: 10, ..Default::default() };
+        FolderScanState::save_counts([(root.id.unwrap(), &current)]).unwrap();
+        assert_eq!(FolderScanState::album_counts(id).unwrap(), history);
+        FolderScanState::save_counts([(child.id.unwrap(), &FolderScanCounts::default())]).unwrap();
+        assert_eq!(FolderScanState::album_counts(id).unwrap(), current);
+        let added = fixture.0.join("legacy/new");
+        fs::create_dir(&added).unwrap();
+        AFolder::add_to_db(id, added.to_str().unwrap()).unwrap();
+        assert_eq!(FolderScanState::album_counts(id).unwrap(), current);
+        FolderScanState::save_counts([(root.id.unwrap(), &FolderScanCounts::default())]).unwrap();
+        assert_eq!(FolderScanState::album_counts(id).unwrap(), FolderScanCounts::default());
+    }
+
+    #[test]
+    fn deferred_album_tracks_visits_and_full_scan_cleans_only_its_marker() {
+        let fixture = Catalog::new();
+        let (album, root) = fixture.album("deferred", false);
+        let id = album.id.unwrap();
+        let child_path = fixture.0.join("deferred/child");
+        fs::create_dir(&child_path).unwrap();
+        let child = AFolder::add_to_db(id, child_path.to_str().unwrap()).unwrap();
+        let (other, _) = fixture.album("other", false);
+        assert!(FolderScanState::deferred_albums().unwrap().contains(&id));
+        let unvisited = FolderScanState::unvisited_deferred_folders().unwrap();
+        assert!(unvisited.contains(&root.id.unwrap()) && unvisited.contains(&child.id.unwrap()));
+        assert!(AFolder::get_all_with_scan_state().unwrap().iter().find(|f| f.id == root.id).unwrap().is_unscanned);
+        FolderScanState::save_counts([(root.id.unwrap(), &FolderScanCounts::default())]).unwrap();
+        assert!(!AFolder::get_all_with_scan_state().unwrap().iter().find(|f| f.id == root.id).unwrap().is_unscanned);
+        assert!(FolderScanState::unvisited_deferred_folders().unwrap().contains(&child.id.unwrap()));
+        Album::update_last_scan_time(id, 123).unwrap();
+        let deferred = FolderScanState::deferred_albums().unwrap();
+        assert!(!deferred.contains(&id));
+        assert!(deferred.contains(&other.id.unwrap()));
+        let conn = open_conn().unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM folder_scan_state s JOIN afolders f ON f.id=s.folder_id WHERE f.album_id=?1 AND s.scanner=?2", params![id, FolderScanState::DEFERRED_ALBUM], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(FolderScanState::directory_scan_failed(root.id.unwrap()).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn visible_counts_bind_the_album_scope_and_keep_global_queries_working() {
+        let fixture = Catalog::new();
+        let (first, first_folder) = fixture.album("first", true);
+        let (second, second_folder) = fixture.album("second", true);
+        let conn = open_conn().unwrap();
+        for (folder_id, name) in [(first_folder.id.unwrap(), "a.jpg"), (first_folder.id.unwrap(), "b.jpg"), (second_folder.id.unwrap(), "c.jpg")] {
+            conn.execute("INSERT INTO afiles(folder_id,name,size,file_type) VALUES(?1,?2,0,1)", params![folder_id, name]).unwrap();
+        }
+        let all = Album::get_visible_counts(None).unwrap();
+        assert_eq!(all.get(&first.id.unwrap()), Some(&2));
+        assert_eq!(all.get(&second.id.unwrap()), Some(&1));
+        let scoped = Album::get_visible_counts(first.id).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped.get(&first.id.unwrap()), Some(&2));
+        assert!(Album::get_visible_counts(Some(i64::MAX)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_counts_are_an_attempted_scan_for_every_previous_state() {
+        let fixture = Catalog::new();
+        let (album, folder) = fixture.album("failures", false);
+        let id = folder.id.unwrap();
+        assert_eq!(FolderScanState::directory_scan_failed(id).unwrap(), None);
+        for version in [-1, 0, 2] {
+            let conn = open_conn().unwrap();
+            conn.execute("INSERT INTO folder_scan_state(folder_id,scanner,version,updated_at) VALUES(?1,?2,?3,0) ON CONFLICT(folder_id,scanner) DO UPDATE SET version=excluded.version", params![id, FolderScanState::DIRECTORY_CONTENTS, version]).unwrap();
+            let counts = FolderScanCounts { failed_count: 1, failed_size: 99, ..Default::default() };
+            FolderScanState::save_counts([(id, &counts)]).unwrap();
+            assert!(!FolderScanState::needs_version(id, FolderScanState::DIRECTORY_CONTENTS, 2).unwrap());
+            assert_eq!(FolderScanState::directory_scan_failed(id).unwrap(), Some(true));
+            assert!(!FolderScanState::unvisited_deferred_folders().unwrap().contains(&id));
+            assert_eq!(FolderScanState::album_counts(album.id.unwrap()).unwrap(), counts);
+            assert_eq!(serde_json::to_value(&counts).unwrap(), serde_json::json!({"skippedCount":0,"skippedSize":0,"failedCount":1,"failedSize":99}));
+            let updated: i64 = conn.query_row("SELECT updated_at FROM folder_scan_state WHERE folder_id=?1 AND scanner=?2", params![id, FolderScanState::DIRECTORY_CONTENTS], |row| row.get(0)).unwrap();
+            FolderScanState::save_counts([(id, &counts)]).unwrap();
+            assert_eq!(conn.query_row("SELECT updated_at FROM folder_scan_state WHERE folder_id=?1 AND scanner=?2", params![id, FolderScanState::DIRECTORY_CONTENTS], |row| row.get::<_,i64>(0)).unwrap(), updated);
         }
     }
 }

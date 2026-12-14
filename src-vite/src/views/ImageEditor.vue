@@ -4,7 +4,7 @@
     <!-- Title Bar -->
     <TitleBar
       v-if="showDesktopTitleBar"
-      :titlebar="`${$t('msgbox.image_editor.title')} - ${shortenFilename(fileInfo?.name || '', 32)}`"
+      :titlebar="editorTitle"
       :resizable="false"
       viewName="ImageEditor"
       class="shrink-0 z-50"
@@ -15,7 +15,7 @@
       data-tauri-drag-region
     >
       <div class="min-w-0 max-w-full text-center text-sm font-medium text-base-content/70 truncate" data-tauri-drag-region>
-        {{ $t('msgbox.image_editor.title') }} - {{ shortenFilename(fileInfo?.name || '', 32) }}
+        {{ editorTitle }}
       </div>
     </div>
 
@@ -25,7 +25,7 @@
       <div class="flex-1 min-w-0 flex flex-col items-center justify-center gap-2">
         <div
           ref="containerRef"
-          class="relative w-full flex-1 rounded-box overflow-hidden border border-base-content/5 bg-base-300/30 shadow-sm cursor-default"
+          class="relative w-full flex-1 rounded-box overflow-hidden border border-base-content/5 bg-base-300/30 cursor-default"
           @pointerdown="handlePreviewPointerDown"
           @pointerup="handlePreviewPointerUp"
           @pointerleave="handlePreviewPointerUp"
@@ -64,22 +64,11 @@
               </figure>
 
               <div
-                v-if="showDiffPreview && canShowDiffPreview"
-                class="pointer-events-none absolute z-50 rounded-box bg-base-100/80 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-base-content/70 left-3 top-3"
+                v-for="badge in previewOverlayBadges"
+                :key="badge.key"
+                :class="['pointer-events-none absolute z-50 rounded-box bg-base-100/80 px-2 py-1 text-xs font-medium uppercase tracking-wide text-base-content/70', badge.pos]"
               >
-                {{ $t('msgbox.image_editor.original') }}
-              </div>
-              <div
-                v-if="showDiffPreview && canShowDiffPreview"
-                class="pointer-events-none absolute z-50 rounded-box bg-base-100/80 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-base-content/70 right-3 top-3"
-              >
-                {{ currentPresetLabel || $t('msgbox.image_editor.adjusted') }}
-              </div>
-              <div
-                v-if="imageReady && !(showDiffPreview && canShowDiffPreview) && currentPresetLabel"
-                class="pointer-events-none absolute z-50 rounded-box bg-base-100/80 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-base-content/70 right-3 top-3"
-              >
-                {{ currentPresetLabel }}
+                {{ badge.text }}
               </div>
 
               <img
@@ -113,7 +102,7 @@
               @dblclick="clickDoCrop"
             >
               <template v-if="cropStatus===1 && (isDragging || isRotating)">
-                <div v-if="isDragging" class="crop-dimensions-display">
+                <div v-if="isDragging" class="crop-dimensions-display text-xs">
                   {{ crop.width }} x {{ crop.height }}
                 </div>
                 <div class="grid-lines">
@@ -180,35 +169,34 @@
         class="w-[320px] flex flex-col gap-3 overflow-y-auto"
         :class="isProcessing ? 'pointer-events-none opacity-60' : ''"
       >
-        <div class="sticky top-0 z-10 bg-base-300 border-b border-base-content/5 pb-1">
-          <div role="tablist" class="sidebar-header-tabs">
+        <div class="sticky top-0 z-10 bg-base-300 pb-1">
+          <div role="tablist" class="mx-2 flex gap-6 border-b border-base-content/10 select-none" :aria-label="$t('msgbox.image_editor.title')">
             <button
+              v-for="tab in [
+                { value: 'edit', label: $t('msgbox.image_editor.tab_edit') },
+                { value: 'adjust', label: $t('msgbox.image_editor.tab_adjust') },
+              ]"
+              :key="tab.value"
+              type="button"
               role="tab"
+              class="-mb-px cursor-pointer border-b-2 pb-2 text-sm transition-colors"
               :class="[
-                'sidebar-header-tab',
-                activeEditorTab === 'edit' ? 'tab-active' : '',
+                activeEditorTab === tab.value
+                  ? 'border-primary text-base-content'
+                  : 'border-transparent text-base-content/50 hover:text-base-content/70',
                 cropStatus === 1 || isProcessing ? 'opacity-50 cursor-default' : '',
               ]"
+              :aria-selected="activeEditorTab === tab.value"
               :disabled="cropStatus === 1 || isProcessing"
-              @click="setActiveEditorTab('edit')"
-            >{{ $t('msgbox.image_editor.tab_edit') }}</button>
-            <button
-              role="tab"
-              :class="[
-                'sidebar-header-tab',
-                activeEditorTab === 'adjust' ? 'tab-active' : '',
-                cropStatus === 1 || isProcessing ? 'opacity-50 cursor-default' : '',
-              ]"
-              :disabled="cropStatus === 1 || isProcessing"
-              @click="setActiveEditorTab('adjust')"
-            >{{ $t('msgbox.image_editor.tab_adjust') }}</button>
+              @click="setActiveEditorTab(tab.value as 'edit' | 'adjust')"
+            >{{ tab.label }}</button>
           </div>
         </div>
 
         <template v-if="activeEditorTab === 'edit'">
-        <section class="rounded-box p-3 space-y-2 bg-base-300/30 border border-base-content/5 shadow-sm">
-          <div class="flex items-center justify-between gap-2">
-            <div class="text-[11px] font-bold uppercase tracking-[0.22em] text-base-content/30">{{ $t('msgbox.image_editor.transform') }}</div>
+        <section class="ui-section">
+          <div class="ui-section-header justify-between">
+            <div >{{ $t('msgbox.image_editor.transform') }}</div>
             <TButton
               buttonSize="small"
               :icon="IconRestore"
@@ -246,9 +234,9 @@
           </div>
         </section>
 
-        <section class="rounded-box p-3 space-y-2 bg-base-300/30 border border-base-content/5 shadow-sm">
-          <div class="flex items-center justify-between gap-2">
-            <div class="text-[11px] font-bold uppercase tracking-[0.22em] text-base-content/30">{{ $t('msgbox.image_editor.crop') }}</div>
+        <section class="ui-section">
+          <div class="ui-section-header justify-between">
+            <div >{{ $t('msgbox.image_editor.crop') }}</div>
             <TButton
               buttonSize="small"
               :icon="IconRestore"
@@ -265,7 +253,7 @@
               :tooltip="cropApplied ? $t('msgbox.image_editor.restore') : $t('msgbox.image_editor.crop')"
               @click="toggleCropMode"
             />
-            <div class="text-xs leading-5 text-base-content/30">
+            <div class="text-xs leading-5 text-base-content/50">
               {{ cropApplied ? $t('msgbox.image_editor.crop_applied_hint') : $t('msgbox.image_editor.crop_hint') }}
             </div>
           </div>
@@ -295,9 +283,9 @@
           </div>
         </section>
 
-        <section class="rounded-box p-3 space-y-2 bg-base-300/30 border border-base-content/5 shadow-sm">
-          <div class="flex items-center justify-between gap-2">
-            <div class="text-[11px] font-bold uppercase tracking-[0.22em] text-base-content/30">{{ $t('msgbox.image_editor.resize') }}</div>
+        <section class="ui-section">
+          <div class="ui-section-header justify-between">
+            <div >{{ $t('msgbox.image_editor.resize') }}</div>
             <TButton
               buttonSize="small"
               :icon="IconRestore"
@@ -310,7 +298,7 @@
           <div class="grid grid-cols-[1fr_auto_1fr] items-end gap-1">
             <div class="form-control w-full">
               <label class="label py-1">
-                <span class="label-text text-xs font-medium opacity-70">{{ $t('msgbox.image_editor.width') }}</span>
+                <span class="label-text text-xs font-medium text-base-content/70">{{ $t('msgbox.image_editor.width') }}</span>
               </label>
               <input
                 v-model="resizeWidthInput"
@@ -337,7 +325,7 @@
 
             <div class="form-control w-full">
               <label class="label py-1">
-                <span class="label-text text-xs font-medium opacity-70">{{ $t('msgbox.image_editor.height') }}</span>
+                <span class="label-text text-xs font-medium text-base-content/70">{{ $t('msgbox.image_editor.height') }}</span>
               </label>
               <input
                 v-model="resizeHeightInput"
@@ -355,7 +343,7 @@
 
           <div class="form-control w-28">
             <label class="label py-1">
-              <span class="label-text text-xs font-medium opacity-70">{{ $t('msgbox.image_editor.percentage') }}</span>
+              <span class="label-text text-xs font-medium text-base-content/70">{{ $t('msgbox.image_editor.percentage') }}</span>
             </label>
             <div class="relative">
               <input
@@ -369,16 +357,16 @@
                 :disabled="cropStatus === 1"
                 @input="handleResizePercentageInput"
               />
-              <span class="pointer-events-none absolute inset-y-0 right-4 flex items-center opacity-50">%</span>
+              <span class="pointer-events-none absolute inset-y-0 right-4 flex items-center text-base-content/50">%</span>
             </div>
           </div>
         </section>
         </template>
 
         <template v-else>
-        <section class="rounded-box p-3 space-y-2 bg-base-300/30 border border-base-content/5 shadow-sm">
-          <div class="flex items-center justify-between gap-2">
-            <div class="text-[11px] font-bold uppercase tracking-[0.22em] text-base-content/30">{{ $t('msgbox.image_editor.histogram') }}</div>
+        <section class="ui-section">
+          <div class="ui-section-header justify-between">
+            <div >{{ $t('msgbox.image_editor.histogram') }}</div>
           </div>
 
           <ImageHistogram
@@ -393,9 +381,9 @@
           />
         </section>
 
-        <section class="rounded-box p-3 space-y-2 border border-base-content/5 shadow-sm bg-base-300/30">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-[11px] font-bold uppercase tracking-[0.22em] text-base-content/30">{{ $t('msgbox.image_editor.presets.title') }}</span>
+        <section class="ui-section">
+          <div class="ui-section-header justify-between">
+            <span >{{ $t('msgbox.image_editor.presets.title') }}</span>
             <div class="flex items-center gap-1">
               <TButton
                 buttonSize="small"
@@ -435,11 +423,11 @@
                     class="w-full h-full rounded-box object-cover pointer-events-none"
                     :style="{ filter: presetThumbnailFilter(option.value) }"
                   />
-                  <IconPalette v-else class="w-4 h-4 text-base-content/10" />
+                  <IconPalette v-else class="w-4 h-4 text-base-content/30" />
                 </div>
               </div>
               <div
-                class="mt-1 text-[9px] text-center truncate font-medium transition-colors uppercase tracking-tight"
+                class="mt-1 text-xs text-center truncate font-medium transition-colors uppercase tracking-tight"
                 :class="selectedPreset === option.value ? 'text-primary' : 'text-base-content/70 group-hover:text-base-content'"
               >
                 {{ option.label }}
@@ -448,9 +436,9 @@
           </div>
         </section>
 
-        <section class="rounded-box p-3 space-y-2 border border-base-content/5 shadow-sm bg-base-300/30">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-[11px] font-bold uppercase tracking-[0.22em] text-base-content/30">{{ $t('msgbox.image_editor.adjustments') }}</span>
+        <section class="ui-section">
+          <div class="ui-section-header justify-between">
+            <span >{{ $t('msgbox.image_editor.adjustments') }}</span>
             <TButton
               buttonSize="small"
               :icon="IconRestore"
@@ -461,27 +449,18 @@
           </div>
 
           <div class="space-y-4 overflow-hidden">
-            <div class="space-y-3">
-              <div v-for="adj in lightSliders" :key="adj.key" class="grid grid-cols-[80px_minmax(0,1fr)] gap-x-4 items-center">
-                <div class="font-medium text-base-content/70 tracking-wide text-xs">{{ adj.label }}</div>
-                <div class="flex items-center gap-2 pr-2 min-w-0">
-                  <SliderInput v-model="adj.model.value" :min="adj.min" :max="adj.max" :step="adj.step" class="flex-1 min-w-0 w-full" />
-                  <span class="text-[10px] font-mono text-base-content/70 w-8 text-right shrink-0">{{ adj.valueDisplay }}</span>
+            <template v-for="(group, groupIndex) in adjustmentSliderGroups" :key="groupIndex">
+              <div v-if="groupIndex > 0" class="h-px bg-base-content/5 mx-1"></div>
+              <div class="space-y-3">
+                <div v-for="adj in group" :key="adj.key" class="grid grid-cols-[80px_minmax(0,1fr)] gap-x-4 items-center">
+                  <div class="font-medium text-base-content/70 tracking-wide text-xs">{{ adj.label }}</div>
+                  <div class="flex items-center gap-2 pr-2 min-w-0">
+                    <SliderInput v-model="adj.model.value" :min="adj.min" :max="adj.max" :step="adj.step" class="flex-1 min-w-0 w-full" />
+                    <span class="text-xs font-mono text-base-content/70 w-8 text-right shrink-0">{{ adj.valueDisplay }}</span>
+                  </div>
                 </div>
               </div>
-            </div>
-
-            <div class="h-px bg-base-content/5 mx-1"></div>
-
-            <div class="space-y-3">
-              <div v-for="adj in colorSliders" :key="adj.key" class="grid grid-cols-[80px_minmax(0,1fr)] gap-x-4 items-center">
-                <div class="font-medium text-base-content/70 tracking-wide text-xs">{{ adj.label }}</div>
-                <div class="flex items-center gap-2 pr-2 min-w-0">
-                  <SliderInput v-model="adj.model.value" :min="adj.min" :max="adj.max" :step="adj.step" class="flex-1 min-w-0 w-full" />
-                  <span class="text-[10px] font-mono text-base-content/70 w-8 text-right shrink-0">{{ adj.valueDisplay }}</span>
-                </div>
-              </div>
-            </div>
+            </template>
           </div>
         </section>
         </template>
@@ -515,7 +494,7 @@
             >
               <IconArrowDown class="w-3 h-3" />
             </button>
-            <ul tabindex="0" class="dropdown-content menu bg-base-100 rounded-box shadow-lg mb-1 p-1 text-sm w-32">
+            <ul tabindex="0" class="dropdown-content menu ui-popover mb-1 p-1 text-sm w-32">
               <li>
                 <a :class="config.imageEditor.saveAs === 0 ? 'active' : ''"
                    @click="config.imageEditor.saveAs = 0; closeSaveDropdown()">
@@ -552,7 +531,7 @@ import { useRouter } from 'vue-router';
 import { useUIStore } from '@/stores/uiStore';
 import { useI18n } from 'vue-i18n';
 import { config } from '@/common/config';
-import { isWin, isLinux, SCALE_VALUES, getFolderPath, getFileExtension, shortenFilename, getFullPath, combineFileName, getSelectOptions, getAssetSrc, getPreviewUrl, getThumbUrl, shouldUseBackendPreview } from '@/common/utils';
+import { isWin, isLinux, SCALE_VALUES, getFolderPath, getFileExtension, formatSelectionTitle, getFullPath, combineFileName, getSelectOptions, getAssetSrc, getPreviewUrl, getThumbUrl, shouldUseBackendPreview } from '@/common/utils';
 import { editImage, checkFileExists, getFileInfo, isCloudOnlyFile } from '@/common/api';
 import { getMaxInscribedRect, clampCenterInRotatedRect, maxResizeT } from '@/common/geometry';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
@@ -598,6 +577,9 @@ const localeMsg = computed(() => messages.value[locale.value] as any);
 const uiStore = useUIStore();
 const appWindow = getCurrentWebviewWindow();
 const showDesktopTitleBar = isWin || isLinux;
+const editorTitle = computed(() =>
+  formatSelectionTitle(t('msgbox.image_editor.title'), t, fileInfo.value?.name ? 1 : 0, fileInfo.value?.name, 32),
+);
 
 function sendToParent(payload: Record<string, any>) {
   void tauriEmit('message-from-image-editor', payload).catch((error) => {
@@ -782,6 +764,18 @@ const currentPresetLabel = computed(() => {
   }
   const key = resolvePresetKey(getCurrentAdjustmentValues());
   return presetOptions.value.find(o => o.value === key)?.label || '';
+});
+const previewOverlayBadges = computed(() => {
+  if (showDiffPreview.value && canShowDiffPreview.value) {
+    return [
+      { key: 'original', pos: 'left-3 top-3', text: localeMsg.value.msgbox.image_editor.original },
+      { key: 'adjusted', pos: 'right-3 top-3', text: currentPresetLabel.value || localeMsg.value.msgbox.image_editor.adjusted },
+    ];
+  }
+  if (imageReady.value && currentPresetLabel.value) {
+    return [{ key: 'preset', pos: 'right-3 top-3', text: currentPresetLabel.value }];
+  }
+  return [];
 });
 const adjustmentFilter = computed(() => {
   return buildAdjustmentFilter({
@@ -1000,54 +994,56 @@ const presetOptions = computed(() => [
   { value: 'invert', label: localeMsg.value.msgbox.image_editor.presets.invert },
   { value: 'custom', label: localeMsg.value.msgbox.image_editor.presets.custom },
 ]);
-const lightSliders = computed(() => [
-  {
-    key: 'brightness',
-    label: localeMsg.value.msgbox.image_editor.brightness,
-    model: brightness,
-    min: -100,
-    max: 100,
-    step: 1,
-    valueDisplay: `${brightness.value > 0 ? '+' : ''}${brightness.value}`,
-  },
-  {
-    key: 'contrast',
-    label: localeMsg.value.msgbox.image_editor.contrast,
-    model: contrast,
-    min: -100,
-    max: 100,
-    step: 1,
-    valueDisplay: `${contrast.value > 0 ? '+' : ''}${contrast.value}`,
-  },
-]);
-const colorSliders = computed(() => [
-  {
-    key: 'saturation',
-    label: localeMsg.value.msgbox.image_editor.saturation,
-    model: saturation,
-    min: 0,
-    max: 200,
-    step: 1,
-    valueDisplay: `${saturation.value}%`,
-  },
-  {
-    key: 'hue',
-    label: localeMsg.value.msgbox.image_editor.hue_rotate,
-    model: hue,
-    min: -180,
-    max: 180,
-    step: 1,
-    valueDisplay: `${hue.value > 0 ? '+' : ''}${hue.value}`,
-  },
-  {
-    key: 'blur',
-    label: localeMsg.value.msgbox.image_editor.blur,
-    model: blur,
-    min: 0,
-    max: 20,
-    step: 1,
-    valueDisplay: `${blur.value}`,
-  },
+const adjustmentSliderGroups = computed(() => [
+  [
+    {
+      key: 'brightness',
+      label: localeMsg.value.msgbox.image_editor.brightness,
+      model: brightness,
+      min: -100,
+      max: 100,
+      step: 1,
+      valueDisplay: `${brightness.value > 0 ? '+' : ''}${brightness.value}`,
+    },
+    {
+      key: 'contrast',
+      label: localeMsg.value.msgbox.image_editor.contrast,
+      model: contrast,
+      min: -100,
+      max: 100,
+      step: 1,
+      valueDisplay: `${contrast.value > 0 ? '+' : ''}${contrast.value}`,
+    },
+  ],
+  [
+    {
+      key: 'saturation',
+      label: localeMsg.value.msgbox.image_editor.saturation,
+      model: saturation,
+      min: 0,
+      max: 200,
+      step: 1,
+      valueDisplay: `${saturation.value}%`,
+    },
+    {
+      key: 'hue',
+      label: localeMsg.value.msgbox.image_editor.hue_rotate,
+      model: hue,
+      min: -180,
+      max: 180,
+      step: 1,
+      valueDisplay: `${hue.value > 0 ? '+' : ''}${hue.value}`,
+    },
+    {
+      key: 'blur',
+      label: localeMsg.value.msgbox.image_editor.blur,
+      model: blur,
+      min: 0,
+      max: 20,
+      step: 1,
+      valueDisplay: `${blur.value}`,
+    },
+  ],
 ]);
 const hasAdjustmentChanges = computed(() => {
   const p = presets.natural;
@@ -2393,10 +2389,9 @@ const clickSave = async () => {
   left: 50%;
   transform: translateX(-50%);
   background-color: rgba(0, 0, 0, 0.5);
-  color: #aaa;
+  color: rgba(255, 255, 255, 0.85);
   padding: 2px 8px;
   border-radius: 14px;
-  font-size: 12px;
   white-space: nowrap;
 }
 </style>

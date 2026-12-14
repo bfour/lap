@@ -36,7 +36,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 // Scoped refreshes and RAW thumbnail requests can open several connections.
 // Keep their library stable until all reads and writes have completed.
-static FILE_REFRESH_LIBRARY_LOCK: RwLock<()> = RwLock::new(());
+pub(crate) static FILE_REFRESH_LIBRARY_LOCK: RwLock<()> = RwLock::new(());
 
 // Linux serves clipboard data from its owner; keep it alive between commands.
 // Serialize writes from the main window and separate viewer windows.
@@ -340,10 +340,7 @@ fn ensure_db_storage_change_allowed(
         return Err("Database storage migration is already in progress.".to_string());
     }
 
-    let is_library_indexing = t_config::get_current_library_state()
-        .map(|state| state.index.status == 1)
-        .unwrap_or(false);
-    if is_library_indexing {
+    if t_utils::has_active_album_scans() {
         return Err(
             "Cannot change database storage while library indexing is running.".to_string(),
         );
@@ -479,6 +476,13 @@ pub async fn switch_library(app_handle: tauri::AppHandle, id: String) -> Result<
     Ok(())
 }
 
+#[tauri::command]
+pub async fn get_thumbnail_cache_size() -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(t_config::get_thumbnail_cache_size)
+        .await
+        .map_err(|error| format!("Failed to join thumbnail cache size task: {error}"))?
+}
+
 /// get library statistics
 #[tauri::command]
 pub async fn get_library_info(id: String) -> Result<LibraryInfo, String> {
@@ -537,10 +541,10 @@ pub fn get_all_albums(refresh_accessibility: bool) -> Result<Vec<Album>, String>
 #[tauri::command]
 pub fn get_all_album_folders(include_excluded: Option<bool>) -> Result<Vec<AFolder>, String> {
     if include_excluded == Some(true) {
-        return AFolder::get_all();
+        return AFolder::get_all_with_scan_state();
     }
     let albums = Album::get_all_albums()?;
-    Ok(AFolder::get_all()?.into_iter().filter(|folder| albums.iter()
+    Ok(AFolder::get_all_with_scan_state()?.into_iter().filter(|folder| albums.iter()
         .find(|album| album.id == Some(folder.album_id))
         .is_some_and(|album| !album.excludes_path(std::path::Path::new(&folder.path)))).collect())
 }
@@ -553,6 +557,41 @@ pub fn generate_directory_thumbnails(
     thumbnail_size: u32,
 ) -> Result<t_image::BatchThumbnailStats, String> {
     t_image::generate_directory_thumbnails(dir_path, output_dir, thumbnail_size)
+}
+
+/// Compare the catalog with a recursively enumerated target directory.
+#[tauri::command]
+pub async fn preview_album_relink(
+    library_id: String,
+    album_id: i64,
+    expected_path: String,
+    target: Option<String>,
+    request_id: String,
+    on_progress: tauri::ipc::Channel<crate::t_utils::RelinkProgress>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        t_utils::preview_album_relink(&library_id, album_id, &expected_path, target.as_deref(), &request_id,
+            |progress| on_progress.send(progress).map_err(|_| "album.relink.errors.cancelled".into()))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn cancel_album_relink(request_id: String) {
+    t_utils::cancel_album_relink(&request_id);
+}
+
+/// Relink an album to a new path.
+#[tauri::command]
+pub async fn relink_album(
+    app_handle: tauri::AppHandle,
+    library_id: String,
+    album_id: i64,
+    expected_path: String,
+    target: String,
+) -> Result<Album, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        t_utils::relink_album(&app_handle, &library_id, album_id, &expected_path, &target)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// get one album
@@ -590,15 +629,25 @@ pub fn recount_album(album_id: i64) -> Result<Album, String> {
 }
 
 #[tauri::command]
-pub fn get_album_visible_counts() -> Result<HashMap<i64, i64>, String> {
-    Album::get_visible_counts()
-        .map_err(|e| format!("Error while getting album visible counts: {}", e))
+pub async fn get_album_visible_counts(album_id: Option<i64>) -> Result<HashMap<i64, i64>, String> {
+    let library_id = t_config::current_library_id()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_current_library(&library_id, || Album::get_visible_counts(album_id))
+    }).await.map_err(|e| format!("Album count task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_album_scan_counts(album_id: i64) -> Result<t_sqlite::FolderScanCounts, String> {
+    let library_id = t_config::current_library_id()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_current_library(&library_id, || t_sqlite::FolderScanState::album_counts(album_id))
+    }).await.map_err(|e| format!("Album scan count task failed: {e}"))?
 }
 
 /// add an album
 #[tauri::command]
 pub fn add_album(app_handle: tauri::AppHandle, folder_path: &str, name: String, description: String,
-    file_types: i64, small_image_filter: i64, excluded_folders: Vec<String>) -> Result<Album, String> {
+    file_types: i64, small_image_filter: i64, excluded_folders: Vec<String>, scan_immediately: Option<bool>) -> Result<Album, String> {
     t_utils::authorize_directory_scope(&app_handle, folder_path).map_err(|e| {
         format!(
             "Error while authorizing album folder '{}': {}",
@@ -608,7 +657,14 @@ pub fn add_album(app_handle: tauri::AppHandle, folder_path: &str, name: String, 
 
     let album = Album::add_album_to_db(folder_path)?;
     let id = album.id.ok_or("New album has no id")?;
-    if let Err(error) = Album::edit(id, &name, &description, file_types, small_image_filter, &excluded_folders) {
+    let save = Album::edit(id, &name, &description, file_types, small_image_filter, &excluded_folders)
+        .and_then(|_| {
+            if !scan_immediately.unwrap_or(true) {
+                t_sqlite::FolderScanState::defer_album(id, folder_path)?;
+            }
+            Ok(())
+        });
+    if let Err(error) = save {
         let _ = Album::delete_from_db(id);
         return Err(error);
     }
@@ -634,18 +690,28 @@ pub async fn edit_album(state: State<'_, IndexCancellation>, id: i64, name: Stri
     Album::edit(id, &name, &description, file_types, small_image_filter, &excluded_folders)
 }
 
+#[derive(serde::Serialize)]
+pub struct AlbumSubfolderEntry {
+    name: String,
+    has_subfolders: bool,
+}
+
 #[tauri::command]
-pub async fn list_album_subfolders(path: String) -> Result<Vec<String>, String> {
+pub async fn list_album_subfolders(path: String) -> Result<Vec<AlbumSubfolderEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut names = Vec::new();
+        let mut entries = Vec::new();
         for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                names.push(entry.file_name().to_string_lossy().to_string());
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                && !t_utils::is_fs_entry_hidden(&entry)
+            {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let has_subfolders = t_utils::detect_visible_subfolder(&entry.path()).unwrap_or(false);
+                entries.push(AlbumSubfolderEntry { name, has_subfolders });
             }
         }
-        names.sort_by_key(|name| name.to_lowercase());
-        Ok(names)
+        entries.sort_by_key(|entry| entry.name.to_lowercase());
+        Ok(entries)
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -726,19 +792,25 @@ pub fn index_album(
 /// cancel indexing
 #[tauri::command]
 pub fn cancel_indexing(state: State<IndexCancellation>, album_id: i64) -> Result<(), String> {
-    state.0.lock().unwrap().insert(album_id, true);
+    let library_id = t_config::current_library_id()?;
+    let mut flags = state.0.lock().unwrap();
+    flags.insert(album_id, true);
+    match std::fs::remove_file(t_utils::index_marker_path(&library_id, album_id)?) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
     Ok(())
 }
 
 #[tauri::command]
-pub fn get_index_recovery_info() -> Option<crate::t_utils::IndexRecoveryInfo> {
-    crate::t_utils::read_index_trace()
-}
-
-#[tauri::command]
-pub fn clear_index_recovery_info() -> Result<(), String> {
-    t_utils::clear_index_trace();
-    Ok(())
+pub fn get_index_recovery_info(album_id: i64) -> Result<Option<String>, String> {
+    let library_id = t_config::current_library_id()?;
+    match std::fs::read_to_string(t_utils::index_marker_path(&library_id, album_id)?) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 // folder
@@ -815,12 +887,16 @@ pub fn select_folder(
 
 /// fetch folder and build a FileNode
 #[tauri::command]
-pub fn fetch_folder(
-    path: &str,
+pub async fn fetch_folder(
+    path: String,
     is_recursive: bool,
     sort: i64,
 ) -> Result<t_utils::FileNode, String> {
-    t_utils::FileNode::build_nodes(path, is_recursive, sort)
+    tauri::async_runtime::spawn_blocking(move || {
+        t_utils::FileNode::build_nodes(&path, is_recursive, sort)
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch folder: {}", e))?
 }
 
 /// count all files in a folder (include all sub-folders)
@@ -849,19 +925,20 @@ pub fn create_folder(path: &str, folder_name: &str) -> Option<String> {
 
 /// rename a folder
 #[tauri::command]
-pub fn rename_folder(folder_path: &str, new_folder_name: &str) -> Option<String> {
+pub fn rename_folder(folder_path: &str, new_folder_name: &str) -> Result<Option<String>, String> {
+    let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
     let new_folder_path = t_utils::rename_folder(folder_path, new_folder_name);
 
-    match new_folder_path {
+    Ok(match new_folder_path {
         Some(new_path) => {
             if let Err(e) = Album::rename_root_folder(folder_path, &new_path) {
                 eprintln!("Error while renaming root folder in DB: {}", e);
-                return None;
+                return Ok(None);
             }
             Some(new_path)
         }
         None => None,
-    }
+    })
 }
 
 /// move a folder
@@ -872,6 +949,7 @@ pub fn move_folder(
     new_folder_path: &str,
     conflict_policy: &str,
 ) -> Result<String, String> {
+    let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
     let old_album_id = AFolder::fetch(folder_path)?.map(|folder| folder.album_id);
     let moved_thumb_keys = if old_album_id.is_some_and(|album_id| album_id != new_album_id) {
         AThumb::get_thumb_keys_in_subtree(folder_path)?
@@ -912,6 +990,8 @@ pub fn move_folder_outside_library(
     new_folder_path: &str,
     conflict_policy: &str,
 ) -> Result<String, String> {
+    crate::metadata::xmp::writeback::flush_path(Path::new(folder_path), false)?;
+    let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
     let transfer = t_utils::move_folder_with_policy(
         folder_path,
         new_folder_path,
@@ -940,6 +1020,7 @@ pub fn copy_folder(
     new_album_id: i64,
     conflict_policy: &str,
 ) -> Result<String, String> {
+    crate::metadata::xmp::writeback::flush_path(Path::new(folder_path), false)?;
     let transfer = t_utils::copy_folder_with_policy(
         folder_path,
         new_folder_path,
@@ -1161,6 +1242,7 @@ mod folder_trash_failure_tests {
 #[tauri::command]
 pub fn delete_folder(folder_path: &str, library_id: &str, expected_identity: &str) -> Result<FolderTrashResult, String> {
     with_current_library(library_id, || {
+        let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
         validate_folder_delete(folder_path, library_id)?;
         verify_folder_delete_identity(folder_path, expected_identity)?;
         #[cfg(windows)]
@@ -1199,6 +1281,7 @@ pub fn delete_folder(folder_path: &str, library_id: &str, expected_identity: &st
 #[tauri::command]
 pub fn delete_folder_permanently(folder_path: &str, library_id: &str, expected_identity: &str) -> Result<usize, String> {
     with_current_library(library_id, || {
+        let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
         validate_folder_delete(folder_path, library_id)?;
         verify_folder_delete_identity(folder_path, expected_identity)?;
         t_utils::delete_folder_permanently(folder_path)?;
@@ -1210,8 +1293,10 @@ pub fn delete_folder_permanently(folder_path: &str, library_id: &str, expected_i
 
 /// reveal a file or folder in the file explorer (or finder)
 #[tauri::command]
-pub fn reveal_path(path: &str) -> Result<(), String> {
-    t_utils::reveal_path(path)
+pub async fn reveal_path(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || t_utils::reveal_path(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// open an external URL or app-specific deep link
@@ -1397,13 +1482,124 @@ pub fn open_files_with_app(file_paths: Vec<String>, app_path: &str) -> Result<()
 
     #[cfg(not(target_os = "macos"))]
     {
-        Command::new(app_path)
-            .args(&file_paths)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let mut command = Command::new(app_path);
+        command.args(&file_paths);
+
+        // An AppImage exports its own library paths. Passing those to a system
+        // application makes the dynamic loader mix Lap's bundled libraries
+        // with the system's, which can fail before the external app starts.
+        #[cfg(target_os = "linux")]
+        sanitize_linux_external_app_env(&mut command);
+
+        command.spawn().map_err(|e| e.to_string())?;
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sanitize_linux_external_app_env(command: &mut Command) {
+    let app_dir = std::env::var_os("APPDIR").map(PathBuf::from);
+
+    for key in ["APPIMAGE", "APPDIR", "ARGV0", "OWD"] {
+        command.env_remove(key);
+    }
+
+    for key in ["LD_LIBRARY_PATH", "LD_PRELOAD", "GIO_EXTRA_MODULES"] {
+        let Some(value) = std::env::var_os(key) else { continue };
+        let filtered = filter_external_app_paths(&value, app_dir.as_deref(), key == "LD_PRELOAD", key == "LD_LIBRARY_PATH");
+
+        if let Some(filtered) = filtered {
+            command.env(key, filtered);
+        } else {
+            command.env_remove(key);
+        }
+    }
+}
+
+// Work on Unix bytes so valid non-UTF-8 paths survive unchanged. LD_PRELOAD
+// accepts spaces as separators. preserve_empty selects LD_LIBRARY_PATH
+// semantics, including current-directory entries.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn filter_external_app_paths(
+    value: &std::ffi::OsStr,
+    app_dir: Option<&Path>,
+    preload: bool,
+    preserve_empty: bool,
+) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut filtered = Vec::new();
+    let mut retained = false;
+    for entry in value.as_bytes().split(|byte| *byte == b':' || (preload && *byte == b' ')) {
+        if entry.is_empty() && !preserve_empty {
+            continue;
+        }
+        let path = Path::new(std::ffi::OsStr::from_bytes(entry));
+        if app_dir.is_some_and(|dir| path == dir || path.starts_with(dir))
+            || entry.windows(b"/.mount_".len()).any(|part| part == b"/.mount_")
+        {
+            continue;
+        }
+        if retained {
+            filtered.push(b':');
+        }
+        retained = true;
+        filtered.extend_from_slice(entry);
+    }
+    retained.then(|| std::ffi::OsString::from_vec(filtered))
+}
+
+#[cfg(all(test, unix))]
+mod external_app_env_tests {
+    use super::filter_external_app_paths;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[test]
+    fn preserves_spaces_and_non_utf8_search_paths() {
+        let value = OsStr::from_bytes(b"/tmp/.mount_Lap_123/usr/lib:/opt/Photo Tools/lib:/opt/\xff/lib");
+        let filtered = filter_external_app_paths(value, None, false, false).unwrap();
+        assert_eq!(filtered.as_bytes(), b"/opt/Photo Tools/lib:/opt/\xff/lib");
+    }
+
+    #[test]
+    fn removes_only_bundle_paths_and_respects_path_boundaries() {
+        let value = OsStr::new("/opt/Lap/usr/lib:/opt/Lap-tools/lib:/usr/lib");
+        assert_eq!(filter_external_app_paths(value, Some(Path::new("/opt/Lap")), false, false).unwrap(),
+            OsStr::new("/opt/Lap-tools/lib:/usr/lib"));
+        assert!(filter_external_app_paths(OsStr::new("/opt/Lap/lib"), Some(Path::new("/opt/Lap")), false, false).is_none());
+    }
+
+    #[test]
+    fn library_search_preserves_empty_entries_and_order() {
+        for (input, expected) in [
+            (":/opt/custom/lib", ":/opt/custom/lib"),
+            ("/opt/Lap/lib:/usr/local/lib", "/usr/local/lib"),
+            (":/opt/Lap/lib::/usr/lib:", "::/usr/lib:"),
+            ("/usr/lib::/opt/custom/lib:", "/usr/lib::/opt/custom/lib:"),
+            ("/opt/Lap/lib:", ""),
+            ("", ""),
+        ] {
+            assert_eq!(filter_external_app_paths(OsStr::new(input), Some(Path::new("/opt/Lap")), false, true),
+                Some(OsStr::new(expected).to_os_string()));
+        }
+        assert_eq!(filter_external_app_paths(OsStr::new("/opt/Lap/lib"), Some(Path::new("/opt/Lap")), false, true), None);
+    }
+
+    #[test]
+    fn semicolons_are_literal_in_external_app_paths() {
+        let value = OsStr::new("/opt/custom;name/lib");
+        assert_eq!(filter_external_app_paths(value, None, false, false), Some(value.to_os_string()));
+        assert_eq!(filter_external_app_paths(value, None, true, false), Some(value.to_os_string()));
+        assert_eq!(filter_external_app_paths(value, None, false, true), Some(value.to_os_string()));
+    }
+
+    #[test]
+    fn preload_accepts_both_space_and_colon_separators() {
+        let value = OsStr::new("/tmp/.mount_Lap_123/lib/hook.so /usr/lib/a.so:/usr/lib/b.so");
+        assert_eq!(filter_external_app_paths(value, None, true, false).unwrap(), OsStr::new("/usr/lib/a.so:/usr/lib/b.so"));
+    }
 }
 
 // file
@@ -1722,19 +1918,27 @@ pub fn get_folder_files(
 #[tauri::command]
 pub async fn sync_album_folder_mtimes(
     app_handle: tauri::AppHandle,
+    library_id: String,
     album_id: i64,
     folder_id: i64,
     folder_path: String,
     group_raw_jpeg_pairs: bool,
+    first_batch_size: Option<u32>,
+    on_first_batch: tauri::ipc::Channel<()>,
 ) -> Result<crate::t_utils::FolderMtimeSyncResult, String> {
     let sync_app_handle = app_handle.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let notify = || {
+            let _ = on_first_batch.send(());
+        };
         crate::t_utils::sync_single_folder(
             &sync_app_handle,
+            &library_id,
             album_id,
             Some(folder_id),
             &folder_path,
             group_raw_jpeg_pairs,
+            Some((first_batch_size.unwrap_or(32).clamp(1, 256), &notify)),
         )
     })
     .await
@@ -1769,11 +1973,9 @@ pub async fn refresh_album_folders(
 ) -> Result<t_utils::FolderMtimeSyncResult, String> {
     let sync_app_handle = app_handle.clone();
     let sync = tauri::async_runtime::spawn_blocking(move || {
-        with_current_library(&library_id, || {
-            t_utils::sync_single_folder(
-                &sync_app_handle, album_id, None, &folder_path, group_raw_jpeg_pairs,
-            )
-        })
+        t_utils::sync_single_folder(
+            &sync_app_handle, &library_id, album_id, None, &folder_path, group_raw_jpeg_pairs, None,
+        )
     })
     .await
     .map_err(|error| format!("Folder refresh task failed: {error}"))??;
@@ -2095,6 +2297,7 @@ pub fn move_file_outside_library(
     batch_id: Option<u64>,
     group_raw_pairs: bool,
 ) -> Result<String, String> {
+    crate::metadata::xmp::writeback::flush_path(Path::new(file_path), group_raw_pairs)?;
     crate::metadata::files::with_transfer_cache(batch_id, |xmp_cache| {
         move_file_outside_library_with_cache(file_id, file_path, new_folder_path, conflict_policy, group_raw_pairs, xmp_cache)
     })
@@ -2154,6 +2357,7 @@ pub fn copy_file(
     batch_id: Option<u64>,
     group_raw_pairs: bool,
 ) -> Result<String, String> {
+    crate::metadata::xmp::writeback::flush_path(Path::new(file_path), group_raw_pairs)?;
     crate::metadata::files::with_transfer_cache(batch_id, |xmp_cache| {
         copy_file_with_cache(file_path, new_folder_path, conflict_policy, group_raw_pairs, xmp_cache)
     })
@@ -3278,6 +3482,7 @@ pub(crate) fn delete_file_group_with(
     group_raw_pairs: bool,
     delete: impl Fn(&str) -> Result<(), String>,
 ) -> Result<BatchDeleteResult, String> {
+    let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
     let component_files = AFile::grouped_component_files(file_id, group_raw_pairs)?;
     for component in &component_files {
         if let Some(path) = component.file_path.as_deref()
@@ -3479,6 +3684,7 @@ fn delete_selected_file_targets(
     catalog: &HashMap<i64, AFile>,
     group_raw_pairs: bool,
 ) -> Result<BatchDeleteResult, String> {
+    let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
     let mut targets = Vec::new();
     let mut owners = Vec::new();
     let mut raw_pairs = Vec::new();
@@ -3734,6 +3940,7 @@ fn delete_resolved_files(
     mut resolved_components: Option<HashMap<i64, Vec<(i64, String)>>>,
     cleanup_sidecars: bool,
 ) -> Result<BatchDeleteResult, String> {
+    let _xmp_activity = crate::metadata::files::SidecarLease::mutation()?;
     struct DeleteGroup {
         primary_id: i64,
         primary_path: String,
@@ -3837,6 +4044,394 @@ fn delete_resolved_files(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureMetadataChanges {
+    pub date_mode: Option<String>,
+    pub taken_date: Option<i64>,
+    pub date_offset_secs: Option<i64>,
+    pub gps_mode: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub altitude: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaptureMetadataItem {
+    pub id: i64,
+    pub e_date_time: Option<String>,
+    pub taken_date: Option<i64>,
+    pub gps_latitude: Option<f64>,
+    pub gps_longitude: Option<f64>,
+    pub gps_altitude: Option<f64>,
+    pub geo_name: Option<String>,
+    pub geo_admin1: Option<String>,
+    pub geo_admin2: Option<String>,
+    pub geo_cc: Option<String>,
+}
+
+fn validate_gps_coordinates(lat: f64, lon: f64) -> Result<(), String> {
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return Err("Latitude must be between -90 and 90".into());
+    }
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err("Longitude must be between -180 and 180".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct GeoLocationPreview {
+    pub geo_name: Option<String>,
+    pub geo_admin1: Option<String>,
+    pub geo_admin2: Option<String>,
+    pub geo_cc: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GeoLocationSearchResult {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub geo_name: String,
+    pub geo_admin1: String,
+    pub geo_admin2: String,
+    pub geo_cc: String,
+}
+
+#[tauri::command]
+pub fn preview_geo_location(latitude: f64, longitude: f64) -> Result<GeoLocationPreview, String> {
+    validate_gps_coordinates(latitude, longitude)?;
+    let (geo_name, geo_admin1, geo_admin2, geo_cc) =
+        crate::t_sqlite::AFile::geocode(Some(latitude), Some(longitude));
+    Ok(GeoLocationPreview {
+        geo_name,
+        geo_admin1,
+        geo_admin2,
+        geo_cc,
+    })
+}
+
+#[tauri::command]
+pub async fn search_geo_locations(
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<GeoLocationSearchResult>, String> {
+    let cap = limit.unwrap_or(12).clamp(1, 30);
+    tauri::async_runtime::spawn_blocking(move || {
+        t_utils::GEOCODER
+            .search_by_name(&query, cap)
+            .into_iter()
+            .map(|r| GeoLocationSearchResult {
+                latitude: r.lat,
+                longitude: r.lon,
+                geo_name: r.name.clone(),
+                geo_admin1: r.admin1.clone(),
+                geo_admin2: r.admin2.clone(),
+                geo_cc: r.cc.clone(),
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+fn format_capture_timestamp(ts: i64, max_year: i32) -> Result<String, String> {
+    use chrono::Datelike;
+    let dt = chrono::DateTime::from_timestamp(ts, 0)
+        .ok_or("Invalid capture timestamp")?
+        .with_timezone(&chrono::Local);
+    let year = dt.year();
+    if !(1900..=max_year).contains(&year) {
+        return Err(format!("Capture year must be between 1900 and {max_year}"));
+    }
+    Ok(dt.format("%Y:%m:%d %H:%M:%S").to_string())
+}
+
+#[tauri::command]
+pub async fn preview_native_capture(
+    library_id: String,
+    file_id: i64,
+) -> Result<CaptureMetadataItem, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        with_current_library(&library_id, || {
+            let conn = crate::t_sqlite::open_conn()?;
+            let (folder, name): (String, String) = conn
+                .query_row(
+                    "SELECT f.path, a.name FROM afiles a JOIN afolders f ON f.id = a.folder_id WHERE a.id = ?1",
+                    [file_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| format!("File {file_id} no longer exists"))?;
+            let file_path = t_utils::get_file_path(&folder, &name);
+            let meta = std::fs::metadata(&file_path)
+                .map_err(|_| format!("Original file is not available locally: {name}"))?;
+            if !meta.is_file() || t_utils::is_cloud_only(&meta) {
+                return Err(format!("Original file is not available locally: {name}"));
+            }
+            let native = crate::metadata::xmp::try_read_native_capture(&file_path, true, true)?;
+            let (e_date_time, taken_date) = native.date.unwrap_or((None, None));
+            let (gps_latitude, gps_longitude, gps_altitude) = native.gps.unwrap_or((None, None, None));
+            let (geo_name, geo_admin1, geo_admin2, geo_cc) =
+                crate::t_sqlite::AFile::geocode(gps_latitude, gps_longitude);
+            Ok(CaptureMetadataItem {
+                id: file_id,
+                e_date_time,
+                taken_date,
+                gps_latitude,
+                gps_longitude,
+                gps_altitude,
+                geo_name,
+                geo_admin1,
+                geo_admin2,
+                geo_cc,
+            })
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn edit_capture_metadata(
+    library_id: String,
+    file_ids: Vec<i64>,
+    changes: CaptureMetadataChanges,
+) -> Result<Vec<CaptureMetadataItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        edit_capture_metadata_sync(library_id, file_ids, changes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn edit_capture_metadata_sync(
+    library_id: String,
+    file_ids: Vec<i64>,
+    changes: CaptureMetadataChanges,
+) -> Result<Vec<CaptureMetadataItem>, String> {
+    if file_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_current_library(&library_id, || {
+        let mut conn = crate::t_sqlite::open_conn()?;
+        apply_capture_metadata_changes(&mut conn, &file_ids, &changes)
+    })
+}
+
+fn apply_capture_metadata_changes(
+    conn: &mut rusqlite::Connection,
+    file_ids: &[i64],
+    changes: &CaptureMetadataChanges,
+) -> Result<Vec<CaptureMetadataItem>, String> {
+    use chrono::Datelike;
+    if file_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_year = chrono::Local::now().year();
+    let mut dirty_mask = 0;
+    let mut reset_date = false;
+    let mut reset_gps = false;
+    if let Some(mode) = changes.date_mode.as_deref() {
+        match mode {
+            "set" => {
+                let ts = changes.taken_date.ok_or("Missing capture timestamp")?;
+                format_capture_timestamp(ts, max_year)?;
+            }
+            "clear" => {}
+            "shift" => {
+                changes.date_offset_secs.ok_or("Missing date shift offset")?;
+            }
+            "reset" => {
+                reset_date = true;
+            }
+            other => return Err(format!("Invalid date mode: {other}")),
+        }
+        dirty_mask |= crate::metadata::schema::CAPTURE_DATE_BIT;
+    }
+    let resolved_geo = match changes.gps_mode.as_deref() {
+        Some("set") => {
+            let lat = changes.latitude.ok_or("Missing latitude")?;
+            let lon = changes.longitude.ok_or("Missing longitude")?;
+            validate_gps_coordinates(lat, lon)?;
+            if let Some(alt) = changes.altitude
+                && !alt.is_finite()
+            {
+                return Err("Invalid altitude".into());
+            }
+            dirty_mask |= crate::metadata::schema::GPS_BIT;
+            Some((lat, lon, changes.altitude, crate::t_sqlite::AFile::geocode(Some(lat), Some(lon))))
+        }
+        Some("clear") => {
+            dirty_mask |= crate::metadata::schema::GPS_BIT;
+            None
+        }
+        Some("reset") => {
+            reset_gps = true;
+            dirty_mask |= crate::metadata::schema::GPS_BIT;
+            None
+        }
+        Some(other) => return Err(format!("Invalid GPS mode: {other}")),
+        None => None,
+    };
+
+    // Read native capture metadata from disk before starting the SQLite write transaction.
+    let mut native_captures = std::collections::HashMap::new();
+    if reset_date || reset_gps {
+        let mut stmt = conn
+            .prepare("SELECT f.path, a.name FROM afiles a JOIN afolders f ON f.id = a.folder_id WHERE a.id = ?1")
+            .map_err(|e| e.to_string())?;
+        for &id in file_ids {
+            let (folder, name): (String, String) = stmt
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|_| format!("File {id} no longer exists"))?;
+            let file_path = t_utils::get_file_path(&folder, &name);
+            let meta = std::fs::metadata(&file_path)
+                .map_err(|_| format!("Original file is not available locally: {name}"))?;
+            if !meta.is_file() || t_utils::is_cloud_only(&meta) {
+                return Err(format!("Original file is not available locally: {name}"));
+            }
+            let native = crate::metadata::xmp::try_read_native_capture(&file_path, reset_gps, reset_date)
+                .map_err(|e| format!("{name}: {e}"))?;
+            native_captures.insert(id, native);
+        }
+    }
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut results = Vec::with_capacity(file_ids.len());
+
+    for &id in file_ids {
+            let native_capture = native_captures.get(&id);
+
+            if let Some(mode) = changes.date_mode.as_deref() {
+                let (e_date_time, taken_date): (Option<String>, Option<i64>) = match mode {
+                    "set" => {
+                        let ts = changes.taken_date.unwrap();
+                        let display = format_capture_timestamp(ts, max_year)?;
+                        (Some(display), Some(ts))
+                    }
+                    "clear" => {
+                        let fallback: Option<i64> = tx
+                            .query_row(
+                                "SELECT COALESCE(modified_at, created_at) FROM afiles WHERE id = ?1",
+                                [id],
+                                |r| r.get(0),
+                            )
+                            .map_err(|_| format!("File {id} no longer exists"))?;
+                        (None, fallback)
+                    }
+                    "shift" => {
+                        let offset = changes.date_offset_secs.unwrap();
+                        let current: Option<i64> = tx
+                            .query_row(
+                                "SELECT COALESCE(taken_date, modified_at, created_at) FROM afiles WHERE id = ?1",
+                                [id],
+                                |r| r.get(0),
+                            )
+                            .map_err(|_| format!("File {id} no longer exists"))?;
+                        let shifted = current
+                            .ok_or_else(|| format!("File {id} has no base timestamp to shift"))?
+                            .checked_add(offset)
+                            .ok_or("Shifted timestamp is out of range")?;
+                        let display = format_capture_timestamp(shifted, max_year)?;
+                        (Some(display), Some(shifted))
+                    }
+                    "reset" => {
+                        let (display, native_ts) = native_capture
+                            .as_ref()
+                            .and_then(|c| c.date.clone())
+                            .unwrap_or((None, None));
+                        let taken = match native_ts {
+                            Some(ts) => Some(ts),
+                            None => tx
+                                .query_row(
+                                    "SELECT COALESCE(modified_at, created_at) FROM afiles WHERE id = ?1",
+                                    [id],
+                                    |r| r.get(0),
+                                )
+                                .map_err(|_| format!("File {id} no longer exists"))?,
+                        };
+                        (display, taken)
+                    }
+                    _ => unreachable!(),
+                };
+                if tx.execute(
+                    "UPDATE afiles SET e_date_time = ?1, taken_date = ?2 WHERE id = ?3",
+                    rusqlite::params![e_date_time, taken_date, id],
+                ).map_err(|e| e.to_string())? != 1 {
+                    return Err(format!("File {id} no longer exists"));
+                }
+            }
+
+            if let Some(mode) = changes.gps_mode.as_deref() {
+                let updated = match mode {
+                    "set" => {
+                        let (lat, lon, alt, (name, admin1, admin2, cc)) = resolved_geo.as_ref().unwrap();
+                        tx.execute(
+                            "UPDATE afiles SET gps_latitude = ?1, gps_longitude = ?2, gps_altitude = ?3,
+                             geo_name = ?4, geo_admin1 = ?5, geo_admin2 = ?6, geo_cc = ?7 WHERE id = ?8",
+                            rusqlite::params![lat, lon, alt, name, admin1, admin2, cc, id],
+                        ).map_err(|e| e.to_string())?
+                    }
+                    "clear" => {
+                        tx.execute(
+                            "UPDATE afiles SET gps_latitude = NULL, gps_longitude = NULL, gps_altitude = NULL,
+                             geo_name = NULL, geo_admin1 = NULL, geo_admin2 = NULL, geo_cc = NULL WHERE id = ?1",
+                            [id],
+                        ).map_err(|e| e.to_string())?
+                    }
+                    "reset" => {
+                        let (lat, lon, alt) = native_capture
+                            .as_ref()
+                            .and_then(|c| c.gps)
+                            .unwrap_or((None, None, None));
+                        let (name, admin1, admin2, cc) = crate::t_sqlite::AFile::geocode(lat, lon);
+                        tx.execute(
+                            "UPDATE afiles SET gps_latitude = ?1, gps_longitude = ?2, gps_altitude = ?3,
+                             geo_name = ?4, geo_admin1 = ?5, geo_admin2 = ?6, geo_cc = ?7 WHERE id = ?8",
+                            rusqlite::params![lat, lon, alt, name, admin1, admin2, cc, id],
+                        ).map_err(|e| e.to_string())?
+                    }
+                    _ => unreachable!(),
+                };
+                if updated != 1 {
+                    return Err(format!("File {id} no longer exists"));
+                }
+            }
+
+            // Keep local-edit protection set on reset as well so an older XMP sidecar
+            // cannot overwrite the restored native value when auto-writeback is off.
+            if dirty_mask != 0 {
+                tx.execute(
+                    "INSERT INTO axmp_imports(file_id, dirty) VALUES(?1, ?2)
+                     ON CONFLICT(file_id) DO UPDATE SET dirty = dirty | excluded.dirty",
+                    rusqlite::params![id, dirty_mask],
+                ).map_err(|e| e.to_string())?;
+            }
+
+            let row = tx.query_row(
+                "SELECT id, e_date_time, taken_date, gps_latitude, gps_longitude, gps_altitude,
+                 geo_name, geo_admin1, geo_admin2, geo_cc FROM afiles WHERE id = ?1",
+                [id],
+                |r| Ok(CaptureMetadataItem {
+                    id: r.get(0)?,
+                    e_date_time: r.get(1)?,
+                    taken_date: r.get(2)?,
+                    gps_latitude: r.get(3)?,
+                    gps_longitude: r.get(4)?,
+                    gps_altitude: r.get(5)?,
+                    geo_name: r.get(6)?,
+                    geo_admin1: r.get(7)?,
+                    geo_admin2: r.get(8)?,
+                    geo_cc: r.get(9)?,
+                }),
+            ).map_err(|_| format!("File {id} no longer exists"))?;
+            results.push(row);
+        }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(results)
+}
+
 #[tauri::command]
 pub fn edit_file_metadata(
     library_id: String,
@@ -3844,7 +4439,19 @@ pub fn edit_file_metadata(
     changes: std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
     for field in changes.keys() {
-        if !matches!(field.as_str(), "e_title" | "e_headline" | "comments" | "e_artist" | "e_copyright") {
+        if !matches!(
+            field.as_str(),
+            "e_title"
+                | "e_headline"
+                | "comments"
+                | "e_artist"
+                | "e_copyright"
+                | "e_sublocation"
+                | "e_city"
+                | "e_state"
+                | "e_country"
+                | "e_country_code"
+        ) {
             return Err(format!("Invalid metadata field: {field}"));
         }
     }
@@ -4519,6 +5126,34 @@ pub fn set_xmp_import_settings(import_xmp_sidecars: bool) {
 }
 
 #[tauri::command]
+pub async fn get_xmp_writeback_status() -> Result<crate::metadata::xmp::writeback::Status, String> {
+    tauri::async_runtime::spawn_blocking(crate::metadata::xmp::writeback::status)
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn set_xmp_auto_write(enabled: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || crate::metadata::xmp::writeback::set_enabled(enabled))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn resolve_xmp_writeback(library_id: String, file_id: i64, action: String) -> Result<Option<serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::metadata::xmp::writeback::resolve(&library_id, file_id, &action)?;
+        if action == "read" {
+            with_current_library(&library_id, || {
+                let Some(file) = AFile::get_file_info(file_id)? else { return Ok(None) };
+                let mut file = serde_json::to_value(file).map_err(|e| e.to_string())?;
+                file["tags"] = serde_json::to_value(ATag::get_tags_for_file(file_id)?).map_err(|e| e.to_string())?;
+                Ok(Some(file))
+            })
+        } else { Ok(None) }
+    })
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn save_xmp_metadata(
     library_id: String,
     file_ids: Vec<i64>,
@@ -4584,6 +5219,12 @@ pub fn rename_tag(tag_id: i64, new_name: &str) -> Result<usize, String> {
 #[tauri::command]
 pub fn delete_tag(tag_id: i64) -> Result<usize, String> {
     ATag::delete(tag_id).map_err(|e| format!("Error while deleting tag: {}", e))
+}
+
+/// delete multiple tags
+#[tauri::command]
+pub fn delete_tags(tag_ids: Vec<i64>) -> Result<usize, String> {
+    ATag::delete_batch(&tag_ids).map_err(|e| format!("Error while deleting tags: {}", e))
 }
 
 /// get all tags for a specific file
@@ -5279,5 +5920,141 @@ mod culling_persistence_tests {
             .unwrap();
         assert_eq!(rating, 5);
         assert!(favorite);
+    }
+
+    #[test]
+    fn capture_metadata_reset_restores_native_values_and_keeps_protection_bits() {
+        let dir = std::env::temp_dir().join(format!(
+            "lap-capture-reset-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("photo.jpg");
+        // Minimal JPEG with embedded XMP GPS (Tokyo: 35.68, 139.77) and DateTimeOriginal.
+        let embedded_xmp = concat!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+            "<rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\">",
+            "<exif:GPSLatitude>35,40.8N</exif:GPSLatitude>",
+            "<exif:GPSLongitude>139,46.2E</exif:GPSLongitude>",
+            "<exif:DateTimeOriginal>2024-05-01T10:00:00Z</exif:DateTimeOriginal>",
+            "</rdf:Description></rdf:RDF></x:xmpmeta>",
+        );
+        let xmp_header = b"http://ns.adobe.com/xap/1.0/\0";
+        let payload_len = (2 + xmp_header.len() + embedded_xmp.len()) as u16;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&payload_len.to_be_bytes());
+        jpeg.extend_from_slice(xmp_header);
+        jpeg.extend_from_slice(embedded_xmp.as_bytes());
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        std::fs::write(&media, &jpeg).unwrap();
+
+        // Sidecar overrides GPS to Paris (48.85, 2.35) and a different date.
+        let sidecar = media.with_extension("xmp");
+        std::fs::write(
+            &sidecar,
+            concat!(
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+                "<rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\">",
+                "<exif:GPSLatitude>48,51.0N</exif:GPSLatitude>",
+                "<exif:GPSLongitude>2,21.0E</exif:GPSLongitude>",
+                "<exif:DateTimeOriginal>2025-01-15T12:00:00Z</exif:DateTimeOriginal>",
+                "</rdf:Description></rdf:RDF></x:xmpmeta>",
+            ),
+        ).unwrap();
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE afolders(id INTEGER PRIMARY KEY, path TEXT);
+             CREATE TABLE afiles(
+                id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT, file_type INTEGER,
+                created_at INTEGER, modified_at INTEGER, taken_date INTEGER,
+                e_date_time TEXT, e_title TEXT, e_headline TEXT, e_artist TEXT, e_copyright TEXT, e_software TEXT,
+                gps_latitude REAL, gps_longitude REAL, gps_altitude REAL,
+                geo_name TEXT, geo_admin1 TEXT, geo_admin2 TEXT, geo_cc TEXT,
+                e_sublocation TEXT, e_city TEXT, e_state TEXT, e_country TEXT, e_country_code TEXT,
+                is_favorite INTEGER DEFAULT 0, rating INTEGER DEFAULT 0, culling_flag INTEGER DEFAULT 0,
+                comments TEXT, has_tags INTEGER DEFAULT 0
+             );
+             CREATE TABLE atags(id INTEGER PRIMARY KEY, name TEXT, source TEXT, parent_id INTEGER);
+             CREATE TABLE afile_tags(file_id INTEGER, tag_id INTEGER);",
+        ).unwrap();
+        crate::metadata::xmp::initialize(&conn).unwrap();
+        conn.execute("INSERT INTO afolders(id, path) VALUES(1, ?1)", [dir.to_str().unwrap()]).unwrap();
+        conn.execute(
+            "INSERT INTO afiles(id, folder_id, name, file_type, created_at, modified_at) VALUES(1, 1, 'photo.jpg', 1, 1000, 1000)",
+            [],
+        ).unwrap();
+
+        // Initial import picks up sidecar overrides (Paris + 2025 date).
+        crate::metadata::xmp::import_with_system(
+            1,
+            media.to_str().unwrap(),
+            &conn,
+            crate::metadata::xmp::XmpImportMode::InitialScan,
+            None,
+            None,
+            None,
+        ).unwrap();
+        let (lat_before, date_before): (Option<f64>, Option<i64>) = conn
+            .query_row("SELECT gps_latitude, taken_date FROM afiles WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!((lat_before.unwrap() - 48.85).abs() < 0.05);
+
+        // Reset GPS only -> restores Tokyo (35.68), leaves date untouched, keeps GPS_BIT set.
+        let reset_gps = super::CaptureMetadataChanges {
+            date_mode: None,
+            taken_date: None,
+            date_offset_secs: None,
+            gps_mode: Some("reset".into()),
+            latitude: None,
+            longitude: None,
+            altitude: None,
+        };
+        let items = super::apply_capture_metadata_changes(&mut conn, &[1], &reset_gps).unwrap();
+        assert!((items[0].gps_latitude.unwrap() - 35.68).abs() < 0.05);
+        assert_eq!(items[0].taken_date, date_before);
+        let dirty: i32 = conn.query_row("SELECT dirty FROM axmp_imports WHERE file_id=1", [], |r| r.get(0)).unwrap();
+        assert_ne!(dirty & crate::metadata::schema::GPS_BIT, 0);
+        assert_eq!(dirty & crate::metadata::schema::CAPTURE_DATE_BIT, 0);
+
+        // Re-importing the stale sidecar must NOT overwrite the reset GPS back to Paris.
+        crate::metadata::xmp::import_with_system(
+            1,
+            media.to_str().unwrap(),
+            &conn,
+            crate::metadata::xmp::XmpImportMode::RefreshNonDestructive,
+            None,
+            None,
+            None,
+        ).unwrap();
+        let lat_after: Option<f64> = conn
+            .query_row("SELECT gps_latitude FROM afiles WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert!((lat_after.unwrap() - 35.68).abs() < 0.05);
+
+        // Batch reset fails before any write if any file fails native read (e.g. corrupt video).
+        let bad_video = dir.join("broken.mp4");
+        std::fs::write(&bad_video, b"not-a-valid-mp4").unwrap();
+        conn.execute(
+            "INSERT INTO afiles(id, folder_id, name, file_type, created_at, modified_at, gps_latitude, gps_longitude)
+             VALUES(2, 1, 'broken.mp4', 2, 1000, 1000, 10.0, 20.0)",
+            [],
+        ).unwrap();
+        conn.execute("UPDATE afiles SET gps_latitude = 11.0, gps_longitude = 22.0 WHERE id = 1", []).unwrap();
+        let err = super::apply_capture_metadata_changes(&mut conn, &[1, 2], &reset_gps);
+        assert!(err.is_err(), "expected batch reset to fail on unreadable video");
+        let (lat1, lat2): (Option<f64>, Option<f64>) = (
+            conn.query_row("SELECT gps_latitude FROM afiles WHERE id=1", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT gps_latitude FROM afiles WHERE id=2", [], |r| r.get(0)).unwrap(),
+        );
+        assert_eq!(lat1, Some(11.0));
+        assert_eq!(lat2, Some(10.0));
+        let dirty2: Option<i32> = conn
+            .query_row("SELECT dirty FROM axmp_imports WHERE file_id=2", [], |r| r.get(0))
+            .ok();
+        assert_eq!(dirty2, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

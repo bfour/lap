@@ -12,7 +12,7 @@
   </p>
 </div>
 
-[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Русский](README.ru.md) | Українська | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | Українська | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 Lap — безкоштовний менеджер фотографій із відкритим кодом для macOS, Windows і Linux, що працює локально. Упорядковуйте наявні папки, шукайте локальним ШІ та керуйте великими бібліотеками без хмарного облікового запису чи передплати.
 
@@ -20,9 +20,13 @@ Lap — безкоштовний менеджер фотографій із ві
   <p><strong><a href="https://julyx10.github.io/lap/">ОФІЦІЙНИЙ САЙТ</a> | <a href="https://julyx10.github.io/lap/demos/lap/index.html">ДЕМО</a></strong></p>
 </div>
 
+> [!IMPORTANT]
+> Наразі єдиний офіційний сайт Lap — [julyx10.github.io/lap](https://julyx10.github.io/lap/).
+> `lapphotos.com` не є офіційним сайтом, не пов’язаний із проєктом Lap, не авторизований і не схвалений проєктом.
+
 ## Завантажити Lap
 
-Відкрийте сторінку [останнього випуску](https://github.com/julyx10/lap/releases/latest), потім завантажте файл, що відповідає вашій системі:
+За можливості завантажуйте Lap безпосередньо з [GitHub Releases](https://github.com/julyx10/lap/releases), а не зі сторонніх сайтів.
 
 | Платформа | Пакунок | Примітка |
 | :-- | :-- | :-- |
@@ -44,7 +48,7 @@ brew install --cask lap
 <p align="center">
   <img src="../docs/public/screenshots/lap_library.png" alt="Локальний менеджер фотобібліотеки Lap" width="900">
   <img src="../docs/public/screenshots/lap_map_view.png" alt="Карта-перегляд Lap" width="900">
-  <img src="../docs/public/screenshots/lap_preview.png" alt="Попередній перегляд фото в Lap" width="900">
+  <img src="../docs/public/screenshots/lap_compare.png" alt="Порівняння фотографій із гістограмами в Lap" width="900">
 </p>
 
 ## Чому Lap

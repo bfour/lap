@@ -25,10 +25,10 @@
       <div class="flex-1 min-w-0 flex flex-col items-center justify-center gap-2">
         <div
           ref="containerRef"
-          class="relative w-full flex-1 min-h-0 rounded-box overflow-hidden border border-base-content/5 bg-base-300/30 shadow-sm flex items-center justify-center"
+          class="relative w-full flex-1 min-h-0 rounded-box overflow-hidden border border-base-content/5 bg-base-300/30 flex items-center justify-center"
         >
           <transition name="fade">
-            <div v-if="isProcessing" class="absolute inset-0 bg-base-100/50 flex items-center justify-center z-50 rounded-box">
+            <div v-if="isProcessing" class="absolute inset-0 bg-base-100/55 backdrop-blur-sm flex items-center justify-center z-50 rounded-box">
               <span class="loading loading-dots text-primary"></span>
             </div>
           </transition>
@@ -102,7 +102,7 @@
                 :style="dial.handle"
                 @pointerdown.stop="startDrag($event, dial.item.fileId, 'transform')"
               >
-                <span class="size-6 rounded-full border border-base-content/15 shadow-md flex items-center justify-center transition-colors group-hover:bg-primary group-hover:text-primary-content"
+                <span class="size-6 rounded-full border border-base-content/15 shadow-lg flex items-center justify-center transition-colors group-hover:bg-primary group-hover:text-primary-content"
                   :class="activeDragKind === 'transform' ? 'bg-primary text-primary-content' : 'bg-base-100 text-primary'">
                   <IconRotate class="size-3.5" />
                 </span>
@@ -114,8 +114,10 @@
 
       <!-- Right: Settings -->
       <div class="w-80 shrink-0 flex flex-col gap-3 overflow-y-auto text-xs">
-        <section class="rounded-box p-3 space-y-2 border border-base-content/5 shadow-sm bg-base-300/30">
-          <div class="font-semibold text-base-content/80">{{ $t('msgbox.montage.layout') }}</div>
+        <section class="ui-section">
+          <div class="ui-section-header">
+            <span >{{ $t('msgbox.montage.layout') }}</span>
+          </div>
           <div class="flex items-center gap-1">
             <TButton
               v-for="option in modeOptions"
@@ -145,8 +147,10 @@
           </button>
         </section>
 
-        <section class="rounded-box p-3 space-y-2 border border-base-content/5 shadow-sm bg-base-300/30">
-          <div class="font-semibold text-base-content/80">{{ $t('msgbox.montage.page') }}</div>
+        <section class="ui-section">
+          <div class="ui-section-header">
+            <span >{{ $t('msgbox.montage.page') }}</span>
+          </div>
           <div class="flex items-center justify-between gap-2">
             <span>{{ $t('msgbox.montage.page_size') }}</span>
             <select v-model="pageKey" class="select select-bordered select-xs w-40">
@@ -160,60 +164,87 @@
               <TButton buttonSize="small" :icon="IconCropPortrait" :selected="!landscape" :tooltip="$t('msgbox.montage.portrait')" @click="landscape = false" />
             </div>
           </div>
-          <div class="text-[11px] text-base-content/30">{{ $t('msgbox.montage.export', { size: exportLabel }) }}</div>
+          <div class="text-xs text-base-content/50">{{ $t('msgbox.montage.export', { size: exportLabel }) }}</div>
         </section>
 
-        <section class="rounded-box p-3 space-y-3 border border-base-content/5 shadow-sm bg-base-300/30">
-          <div class="font-semibold text-base-content/80">{{ $t('msgbox.montage.style') }}</div>
-          <div class="flex items-center justify-between gap-2">
-            <span>{{ $t('msgbox.montage.background') }}</span>
-            <MontageColorSwatches v-model="background" v-model:recent="config.montage.lastCustomBackground" :presets="MONTAGE_BACKGROUND_PRESETS" />
+        <section class="ui-section">
+          <div class="ui-section-header">
+            <span >{{ $t('msgbox.montage.style') }}</span>
           </div>
+          <div class="space-y-4 pt-1">
+            <div class="min-h-6 flex items-center justify-between gap-2">
+              <span>{{ $t('msgbox.montage.background') }}</span>
+              <MontageColorSwatches v-model="background" v-model:recent="config.montage.lastCustomBackground" :presets="MONTAGE_BACKGROUND_PRESETS" />
+            </div>
 
-          <div v-if="mode === 'pile'" class="space-y-1">
-            <div class="flex items-center justify-between gap-2">
+            <div v-if="mode === 'pile'" class="flex items-center justify-between gap-2">
               <label for="montage-rotation">{{ $t('msgbox.montage.random_rotation') }}</label>
-              <span class="text-base-content/30 tabular-nums">± {{ maxRotation }}°</span>
+              <SliderInput
+                id="montage-rotation"
+                v-model="maxRotation"
+                :min="0"
+                :max="30"
+                :step="1"
+                class="shrink-0"
+                :tooltip="`± ${maxRotation}°`"
+              />
             </div>
-            <SliderInput id="montage-rotation" v-model="maxRotation" :min="0" :max="30" :step="1" class="w-full!" />
-          </div>
-          <div v-else class="space-y-1">
-            <div class="flex items-center justify-between gap-2">
+            <div v-else class="flex items-center justify-between gap-2">
               <label for="montage-spacing">{{ $t('msgbox.montage.spacing') }}</label>
-              <span class="text-base-content/30 tabular-nums whitespace-nowrap">{{ toExportPx(spacing) }} px</span>
+              <SliderInput
+                id="montage-spacing"
+                v-model="spacing"
+                :min="0"
+                :max="5"
+                :step="0.25"
+                class="shrink-0"
+                :tooltip="`${toExportPx(spacing)} px`"
+              />
             </div>
-            <SliderInput id="montage-spacing" v-model="spacing" :min="0" :max="5" :step="0.25" class="w-full!" />
-          </div>
 
-          <label class="flex items-center justify-between gap-2 cursor-pointer">
-            <span>{{ $t('msgbox.montage.border') }}</span>
-            <input v-model="borderOn" type="checkbox" class="toggle toggle-xs toggle-primary" />
-          </label>
-          <div class="flex items-center justify-between gap-2" :class="{ 'opacity-50 pointer-events-none': !borderOn }" :inert="!borderOn">
-            <span>{{ $t('msgbox.montage.border_color') }}</span>
-            <MontageColorSwatches v-model="borderColor" v-model:recent="config.montage.lastCustomBorderColor" :presets="MONTAGE_BACKGROUND_PRESETS" />
-          </div>
-          <div :class="{ 'opacity-50': !borderOn }" class="space-y-1">
-            <div class="flex items-center justify-between gap-2">
-              <label for="montage-border">{{ $t('msgbox.montage.border_width') }}</label>
-              <span class="text-base-content/30 tabular-nums whitespace-nowrap">{{ border }}%</span>
+            <div class="space-y-2.5">
+              <label class="min-h-6 flex items-center justify-between gap-2 cursor-pointer">
+                <span>{{ $t('msgbox.montage.border') }}</span>
+                <input v-model="borderOn" type="checkbox" class="toggle toggle-xs toggle-primary" />
+              </label>
+              <div class="min-h-6 flex items-center justify-between gap-2" :inert="!borderOn">
+                <span :class="{ 'text-base-content/30': !borderOn }">{{ $t('msgbox.montage.border_color') }}</span>
+                <MontageColorSwatches
+                  v-model="borderColor"
+                  v-model:recent="config.montage.lastCustomBorderColor"
+                  :presets="MONTAGE_BACKGROUND_PRESETS"
+                  :class="{ 'opacity-30 pointer-events-none': !borderOn }"
+                />
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <label for="montage-border" :class="{ 'text-base-content/30': !borderOn }">{{ $t('msgbox.montage.border_width') }}</label>
+                <SliderInput
+                  id="montage-border"
+                  v-model="border"
+                  :min="0"
+                  :max="4"
+                  :step="0.25"
+                  class="shrink-0"
+                  :disabled="!borderOn"
+                  :tooltip="`${border}%`"
+                />
+              </div>
             </div>
-            <SliderInput id="montage-border" v-model="border" :min="0" :max="4" :step="0.25" class="w-full!" :disabled="!borderOn" />
-          </div>
 
-          <label class="flex items-center justify-between gap-2 cursor-pointer">
-            <span>{{ $t('msgbox.montage.shadow') }}</span>
-            <input v-model="shadow" type="checkbox" class="toggle toggle-xs toggle-primary" />
-          </label>
+            <label class="min-h-6 flex items-center justify-between cursor-pointer">
+              <span>{{ $t('msgbox.montage.shadow') }}</span>
+              <input v-model="shadow" type="checkbox" class="toggle toggle-xs toggle-primary" />
+            </label>
+          </div>
         </section>
 
       </div>
     </div>
 
     <!-- Bottom Bar -->
-    <div class="h-14 shrink-0 flex items-center justify-end px-4 gap-2">
+    <div class="h-14 shrink-0 flex items-center justify-end px-4 gap-2 select-none">
       <button
-        class="px-4 py-1 rounded-box hover:bg-base-100 hover:text-base-content cursor-pointer text-sm mr-4"
+        class="btn btn-sm"
         :disabled="isProcessing"
         @click="closeWindow"
       >{{ $t('msgbox.image_editor.cancel') }}</button>
@@ -233,33 +264,38 @@
     <PrintImage ref="printImageView" />
 
     <!-- Save dialog: destination folder and file name -->
-    <ModalDialog v-if="showSaveDialog" :title="$t('msgbox.montage.save_title')" :width="480" @cancel="closeSaveDialog">
-      <div class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-3 items-center text-sm">
-        <div>{{ $t('msgbox.montage.folder') }}</div>
-        <div class="flex items-center gap-1">
-          <input v-model="saveFolder" type="text" class="px-2 py-1 flex-1 min-w-0 input" @input="saveError = ''" />
-          <TButton :icon="IconFolder" :tooltip="$t('msgbox.montage.browse')" @click="browseFolder" />
+    <ModalDialog class="w-120" v-if="showSaveDialog" :title="$t('msgbox.montage.save_title')" @cancel="closeSaveDialog">
+      <div class="space-y-2 text-sm">
+        <section class="ui-section">
+          <div class="grid grid-cols-[8rem_minmax(0,1fr)] items-center gap-x-4 gap-y-2">
+            <div class="ui-section-label flex min-h-8 items-center">{{ $t('msgbox.montage.folder') }}</div>
+            <div class="flex min-w-0 items-center gap-1">
+              <input v-model="saveFolder" type="text" class="input input-sm min-w-0 flex-1 text-sm" @input="saveError = ''" />
+              <TButton :icon="IconFolder" :tooltip="$t('msgbox.montage.browse')" @click="browseFolder" />
+            </div>
+
+            <div class="ui-section-label flex min-h-8 items-center">{{ $t('msgbox.montage.file_name') }}</div>
+            <div class="flex min-w-0 items-center">
+              <input
+                ref="saveNameRef"
+                v-model="saveName"
+                type="text"
+                maxlength="255"
+                class="input input-sm min-w-0 flex-1 text-sm"
+                @input="saveError = ''"
+                @keydown.enter.prevent="confirmSave"
+              />
+              <span class="px-2 text-sm text-base-content/50">.{{ outputFormat }}</span>
+            </div>
+          </div>
+        </section>
+        <p class="min-h-6 px-1 text-xs text-error wrap-break-word">{{ saveError }}</p>
+        <div class="flex justify-end space-x-4">
+          <button class="t-button-default" :disabled="isProcessing" @click="closeSaveDialog">{{ $t('msgbox.image_editor.cancel') }}</button>
+          <button class="t-button-primary" :disabled="isProcessing" @click="confirmSave">
+            <span v-if="isProcessing" class="loading loading-spinner loading-xs mr-2"></span>{{ $t('msgbox.image_editor.save_as_new') }}
+          </button>
         </div>
-        <div>{{ $t('msgbox.montage.file_name') }}</div>
-        <div class="flex items-center">
-          <input
-            ref="saveNameRef"
-            v-model="saveName"
-            type="text"
-            maxlength="255"
-            class="px-2 py-1 flex-1 min-w-0 input"
-            @input="saveError = ''"
-            @keydown.enter.prevent="confirmSave"
-          />
-          <span class="label px-2 text-sm">.{{ outputFormat }}</span>
-        </div>
-      </div>
-      <p class="p-1 min-h-6 text-error text-xs wrap-break-word">{{ saveError }}</p>
-      <div class="mt-2 flex justify-end space-x-4">
-        <button class="t-button-default" :disabled="isProcessing" @click="closeSaveDialog">{{ $t('msgbox.image_editor.cancel') }}</button>
-        <button class="t-button-primary" :disabled="isProcessing" @click="confirmSave">
-          <span v-if="isProcessing" class="loading loading-spinner loading-xs mr-2"></span>{{ $t('msgbox.image_editor.save_as_new') }}
-        </button>
       </div>
     </ModalDialog>
   </div>
@@ -272,7 +308,7 @@ import { ref, toRefs, computed, onMounted, onUnmounted, watch, nextTick } from '
 import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { config } from '@/common/config';
-import { isWin, isLinux, getFolderPath, getFullPath, combineFileName, getSelectOptions, getThumbUrl, isValidFileName, formatFileSize, formatDimensionText, formatTimestamp, formatCameraInfo, formatCaptureSettings } from '@/common/utils';
+import { isWin, isLinux, getFolderPath, getFullPath, combineFileName, formatSelectionTitle, getSelectOptions, getThumbUrl, isValidFileName, formatFileSize, formatDimensionText, formatTimestamp, formatCameraInfo, formatCaptureSettings } from '@/common/utils';
 import { getFileInfo, checkFileExists, renderMontage } from '@/common/api';
 import { computeMontageLayout, shuffled, type MontageItem } from '@/common/montageLayout';
 import { getAspectRatio } from '@/common/layout';
@@ -308,7 +344,9 @@ const photoScaling = computed(() => mode.value === 'card' || mode.value === 'gri
 const seed = ref(1);        // pile placement
 const isProcessing = ref(false);
 
-const titleText = computed(() => `${t('msgbox.montage.title')} - ${t('toolbar.filter.select_count', { count: files.value.length })}`);
+const titleText = computed(() =>
+  formatSelectionTitle(t('msgbox.montage.title'), t, files.value.length, files.value[0]?.name),
+);
 
 const modeOptions = computed(() => [
   { value: 'card' as const, icon: IconCard, label: localeMsg.value.settings.grid.style_options[0] },

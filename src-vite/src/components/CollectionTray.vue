@@ -2,41 +2,38 @@
   <section
     data-collection-tray-root="true"
     :data-collection-drop-new="collections.length === 0 ? 'true' : undefined"
-    class="collection-tray min-h-0 flex flex-col  border-t border-base-content/5 shadow-sm"
+    class="collection-tray min-h-0 flex flex-col border-t border-base-content/5"
     :class="libConfig.activePane === 'collection' ? '' : 'sidebar-pane-inactive'"
   >
-    <div class="sidebar-panel-header cursor-pointer" @click="$emit('toggle-expanded')">
-      <TButton
-        :icon="IconRight"
-        :buttonSize="'small'"
-        iconClasses="transition-transform duration-200"
-        :iconStyle="{ transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }"
-        @click.stop="$emit('toggle-expanded')"
-      />
-      <span class="sidebar-panel-header-title flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">
-        {{ $t('collection.title') }}<template v-if="collections.length > 0"> ({{ collections.length.toLocaleString() }})</template>
-      </span>
-      <span v-if="isItemDragging" class="badge badge-sm badge-primary badge-outline shrink-0">
-        {{ $t('collection.drop_title_hint') }}
-      </span>
-      <TButton
-        v-if="expanded"
-        :icon="IconAdd"
-        :buttonSize="'small'"
-        :tooltip="$t('collection.add')"
-        :disabled="collections.length >= maxCollectionCount"
-        @click.stop="addCollection"
-      />
-      <ContextMenu
-        v-if="expanded"
-        data-collection-reorder-area
-        :menuItems="collectionPanelMenuItems"
-        :iconMenu="IconMore"
-        :smallIcon="true"
-        @click.stop
-        @open-change="collectionPanelMenuOpen = $event"
-      />
-    </div>
+    <PanelHeader
+      class="cursor-pointer"
+      :title="$t('collection.title')"
+      :count="collections.length"
+      @click="$emit('toggle-expanded')"
+    >
+      <template #leading>
+        <TButton
+          :icon="IconRight"
+          :buttonSize="'small'"
+          iconClasses="transition-transform duration-200"
+          :iconStyle="{ transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }"
+          @click.stop="$emit('toggle-expanded')"
+        />
+      </template>
+      <template v-if="isItemDragging || expanded" #actions>
+        <span v-if="isItemDragging" class="badge badge-sm badge-primary badge-outline shrink-0">
+          {{ $t('collection.drop_title_hint') }}
+        </span>
+        <TButton
+          v-if="expanded"
+          :icon="IconAdd"
+          :buttonSize="'small'"
+          :tooltip="$t('collection.add')"
+          :disabled="collections.length >= maxCollectionCount"
+          @click.stop="addCollection"
+        />
+      </template>
+    </PanelHeader>
 
     <transition
       enter-active-class="transition-all duration-200 ease-out"
@@ -49,30 +46,7 @@
       <div v-if="expanded" class="flex min-h-0 flex-1 transform-gpu overflow-hidden">
         <div class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-1">
           <div v-if="collections.length > 10" class="mx-1 mb-2 px-1 shrink-0">
-            <div
-              :class="[
-                'h-8 flex items-center rounded-box transition-colors bg-base-100/40',
-                isSearchFocused ? 'border-2 border-primary' : 'border border-base-content/10 hover:border-base-content/30',
-              ]"
-            >
-              <IconSearch class="ml-2 w-4 h-4 shrink-0" :class="isSearchFocused ? 'text-primary/70' : 'text-base-content/30'" />
-              <input
-                v-model="searchQuery"
-                type="text"
-                :placeholder="$t('collection.search')"
-                class="w-full min-w-0 bg-transparent border-none focus:ring-0 px-2 text-sm placeholder-base-content/30 focus:outline-none"
-                @focus="isSearchFocused = true"
-                @blur="isSearchFocused = false"
-              />
-              <button
-                v-if="searchQuery"
-                type="button"
-                class="mr-1 p-1 rounded-box text-base-content/30 hover:text-base-content/70"
-                @click="searchQuery = ''"
-              >
-                <IconClose class="w-4 h-4" />
-              </button>
-            </div>
+            <SearchInput v-model="searchQuery" :placeholder="$t('collection.search')" />
           </div>
           <VueDraggable
             v-model="collections"
@@ -85,26 +59,27 @@
             ghost-class="sidebar-reorder-placeholder"
             :revertOnSpill="true"
             :bubble-scroll="false"
-            :disabled="!isReorderingCollections || !canReorderCollections"
-            @start="onReorderStart"
-            @end="onReorderEnd"
+            :disabled="reorderingCollectionId === null || !canReorderCollections"
+            @start="setReorderDragging(true); onReorderStart()"
+            @end="setReorderDragging(false); onReorderEnd($event)"
             @drop.stop
           >
             <div
               v-for="collection in filteredCollections"
               :key="collection.id"
-              data-collection-reorder-area
+              :data-collection-reorder-area="reorderingCollectionId === collection.id ? 'true' : undefined"
               :data-collection-drop-id="renamingId === collection.id ? undefined : collection.id"
               :class="[
                 'sidebar-item group border-2 border-transparent transition-colors',
                 selectedId === collection.id ? 'sidebar-item-selected' : 'sidebar-item-hover',
               ]"
               @click="selectCollection(collection)"
+              @contextmenu.prevent.stop="openCollectionMenu(collection, $event)"
             >
             <IconDragHandle
-              v-if="isReorderingCollections && canReorderCollections"
-              class="collection-drag-handle p-1 w-6 h-6 shrink-0 cursor-grab text-base-content/30"
-              :title="$t('collection.reorder')"
+              v-if="reorderingCollectionId === collection.id && canReorderCollections"
+              class="collection-drag-handle p-1 w-6 h-6 shrink-0 cursor-ns-resize text-base-content/30"
+              :title="$t('menu.album.reorder')"
               @click.stop
             />
             <IconCollection class="pr-1 w-6 h-6 shrink-0" />
@@ -120,7 +95,7 @@
               @keydown.escape.prevent="cancelRename"
               @blur="commitRename(collection)"
             />
-            <span v-else class="sidebar-item-label">{{ collection.name }}</span>
+            <span v-else class="sidebar-item-label" @dblclick.stop="startRename(collection)">{{ collection.name }}</span>
             <div class="ml-auto flex flex-row items-center text-base-content/30">
               <span
                 v-if="renamingId !== collection.id && getCollectionDisplayCount(collection) > 0"
@@ -135,6 +110,7 @@
                 ]"
               >
                 <ContextMenu
+                  :ref="(menu: any) => { if (menu) collectionMenus[collection.id] = menu; else delete collectionMenus[collection.id]; }"
                   :iconMenu="IconMore"
                   :menuItems="collectionMenuItems(collection)"
                   :smallIcon="true"
@@ -148,7 +124,7 @@
           </div>
           <div
             v-if="!isLoadingCollections && collections.length === 0 && !renamingId"
-            class="mt-2 px-3 py-3 flex flex-col items-center gap-1 text-center text-base-content/30"
+            class="mt-2 px-3 py-3 flex flex-col items-center gap-1 text-center text-base-content/50"
           >
             <span class="text-sm">{{ $t('collection.empty_content') }}</span>
             <span class="text-xs">{{ $t('collection.drop_here') }}</span>
@@ -180,6 +156,8 @@
 </template>
 
 <script setup lang="ts">
+import PanelHeader from '@/components/PanelHeader.vue';
+import { useReorderCursor } from '@/common/utils';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { emit as tauriEmit, listen } from '@tauri-apps/api/event';
 import { useI18n } from 'vue-i18n';
@@ -187,11 +165,14 @@ import { useUIStore } from '@/stores/uiStore';
 import { config, libConfig } from '@/common/config';
 import { clearCollection, createCollection, deleteCollection as deleteCollectionApi, getCollectionCounts, listCollections, renameCollection, reorderCollections } from '@/common/api';
 import { useLibraryChangeRefresh } from '@/composables/useLibraryChangeRefresh';
-import { IconAdd, IconRight, IconRename, IconMore, IconCollection, IconRemove, IconTrash, IconClose, IconSearch, IconDragHandle, IconOrder } from '@/common/icons';
+import { IconAdd, IconRight, IconRename, IconMore, IconCollection, IconRemove, IconDragHandle, IconOrder } from '@/common/icons';
 import { VueDraggable, type DraggableEvent } from 'vue-draggable-plus';
 import ContextMenu from '@/components/ContextMenu.vue';
 import MessageBox from '@/components/MessageBox.vue';
+import SearchInput from '@/components/SearchInput.vue';
 import TButton from '@/components/TButton.vue';
+
+const setReorderDragging = useReorderCursor();
 
 const props = defineProps({
   expanded: {
@@ -215,7 +196,6 @@ const collections = ref<Collection[]>([]);
 const isLoadingCollections = ref(true);
 const maxCollectionCount = computed(() => Math.max(1, Number(config.main.maxCollectionCount) || 100));
 const searchQuery = ref('');
-const isSearchFocused = ref(false);
 const filteredCollections = computed(() => {
   const query = searchQuery.value.trim().toLocaleLowerCase();
   return query
@@ -230,8 +210,9 @@ watch(() => libConfig.activePane, () => {
 });
 const selectedId = ref<number | null>(Number(libConfig.collection.selectedId || 0) || null);
 const getCollectionDisplayCount = (collection: Collection) => Number(libConfig.collection.counts?.[String(collection.id)] || 0);
-const isReorderingCollections = ref(false);
-const collectionPanelMenuOpen = ref(false);
+const reorderingCollectionId = ref<number | null>(null);
+const isReorderingDrag = ref(false);
+const collectionMenus = ref<Record<number, { open: (x: number, y: number) => void }>>({});
 const renamingId = ref<number | null>(null);
 const renameValue = ref('');
 const renameInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
@@ -239,20 +220,14 @@ const isItemDragging = ref(false);
 const canReorderCollections = computed(() =>
   collections.value.length > 1 && !searchQuery.value.trim() && renamingId.value === null && !isItemDragging.value
 );
-const collectionPanelMenuItems = computed(() => [{
-  label: t('collection.reorder'),
-  icon: IconOrder,
-  disabled: !canReorderCollections.value,
-  action: () => { isReorderingCollections.value = !isReorderingCollections.value; },
-}]);
 watch(canReorderCollections, (canReorder) => {
-  if (!canReorder) isReorderingCollections.value = false;
+  if (!canReorder) reorderingCollectionId.value = null;
 });
 watch(() => props.expanded, (expanded) => {
   if (expanded) return;
-  isReorderingCollections.value = false;
-  collectionPanelMenuOpen.value = false;
+  reorderingCollectionId.value = null;
 });
+watch(() => libConfig._libraryId, () => { reorderingCollectionId.value = null; });
 const deleteTarget = ref<Collection | null>(null);
 const clearTarget = ref<Collection | null>(null);
 let unlistenCollectionFilesDropped: (() => void) | null = null;
@@ -291,7 +266,7 @@ onMounted(async () => {
   });
   unlistenLibrarySwitched = await listen('library-switched', async () => {
     selectedId.value = Number(libConfig.collection.selectedId || 0) || null;
-    isReorderingCollections.value = false;
+    reorderingCollectionId.value = null;
     renamingId.value = null;
     renameValue.value = '';
     deleteTarget.value = null;
@@ -422,6 +397,10 @@ async function confirmClear() {
   await tauriEmit('refresh-content');
 }
 
+function openCollectionMenu(collection: Collection, event: MouseEvent) {
+  collectionMenus.value[collection.id]?.open(event.clientX, event.clientY);
+}
+
 function collectionMenuItems(collection: Collection) {
   return [
     {
@@ -429,31 +408,40 @@ function collectionMenuItems(collection: Collection) {
       icon: IconRename,
       action: () => startRename(collection),
     },
+    { label: "-", action: null },
     {
-      label: t('collection.clear'),
-      action: () => { clearTarget.value = collection; },
+      label: t('menu.album.reorder'),
+      icon: IconOrder,
+      disabled: !canReorderCollections.value,
+      action: () => { reorderingCollectionId.value = collection.id; },
     },
     { label: "-", action: null },
     {
       label: t('collection.delete'),
-      icon: IconTrash,
+      icon: IconRemove,
       action: () => deleteCollection(collection),
+    },
+    {
+      label: t('collection.clear'),
+      action: () => { clearTarget.value = collection; },
     },
   ];
 }
 
 function handleReorderOutsidePointerDown(event: PointerEvent) {
-  if (event.button !== 0 || !isReorderingCollections.value || collectionPanelMenuOpen.value) return;
+  if (event.button !== 0 || reorderingCollectionId.value === null || isReorderingDrag.value) return;
   if (event.target instanceof Element && event.target.closest('[data-collection-reorder-area]')) return;
-  isReorderingCollections.value = false;
+  reorderingCollectionId.value = null;
 }
 
 function onReorderStart() {
+  isReorderingDrag.value = true;
   uiStore.removeInputHandler('CollectionTrayDrag');
   uiStore.pushInputHandler('CollectionTrayDrag');
 }
 
 async function onReorderEnd({ oldIndex, newIndex }: DraggableEvent) {
+  isReorderingDrag.value = false;
   setTimeout(() => uiStore.removeInputHandler('CollectionTrayDrag'), 0);
   if (oldIndex === newIndex) return;
   try {

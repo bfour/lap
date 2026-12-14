@@ -97,6 +97,10 @@ export async function resetDbStorageDir() {
   }
 }
 
+export function getThumbnailCacheSize() {
+  return invoke('get_thumbnail_cache_size');
+}
+
 export function getThumbnailCacheLocation() {
   return invoke('get_thumbnail_cache_location');
 }
@@ -432,23 +436,32 @@ export async function recountAlbum(albumId) {
   return null;
 }
 
-export async function getAlbumVisibleCounts() {
+export async function getAlbumVisibleCounts(albumId = null) {
   try {
-    return await invoke('get_album_visible_counts');
+    return await invoke('get_album_visible_counts', { albumId });
   } catch (error) {
     console.error('getAlbumVisibleCounts:', error);
   }
   return null;
 }
 
+export async function getAlbumScanCounts(albumId) {
+  try {
+    return await invoke('get_album_scan_counts', { albumId });
+  } catch (error) {
+    console.error('getAlbumScanCounts:', error);
+    return null;
+  }
+}
+
 // add an album to db
-export async function addAlbum(folderPath, name, description, filters) {
+export async function addAlbum(folderPath, name, description, filters, scanImmediately = true) {
   if(!folderPath) {
     return null;
   }
   try {
     const { fileTypes, smallImageFilter, excludedFolders } = filters;
-    const newAlbum = await invoke('add_album', { folderPath, name, description, fileTypes, smallImageFilter, excludedFolders });
+    const newAlbum = await invoke('add_album', { folderPath, name, description, fileTypes, smallImageFilter, excludedFolders, scanImmediately });
     console.log('add_album', newAlbum);
     if(newAlbum) {
       return {
@@ -582,16 +595,6 @@ export async function fetchFolder(path, isRecursive, sort = 0) {
   try {
     const folder = await invoke('fetch_folder', { path, isRecursive, sort });
     if(folder) {
-      // get root folder status
-      folder.is_favorite = await getFolderFavorite(folder.path);
-      folder.is_excluded_from_search = await getFolderSearchExcluded(folder.path);
-      // get folder children's favorite status
-      for (let i = 0; i < folder.children.length; i++) {
-        const child = folder.children[i];
-        child.is_favorite = await getFolderFavorite(child.path);
-        child.is_excluded_from_search = await getFolderSearchExcluded(child.path);
-      }
-      console.log('fetchFolder:', folder);
       return folder;
     };
   } catch (error) {
@@ -894,9 +897,7 @@ export async function getQueryFilePosition(params, fileId) {
       params,
       fileId,
     });
-    if (pos === 0 || pos) {
-      return pos;
-    }
+    return pos ?? -1;
   } catch (error) {
     console.error('getQueryFilePosition error:', error);
   }
@@ -1082,12 +1083,15 @@ export async function getFolderFiles(folderId, folderPath, fromDbOnly) {
 };
 
 // sync a single folder's mtime and DB records with the filesystem
-export async function syncAlbumFolderMtimes(albumId, folderId, folderPath) {
+export async function syncAlbumFolderMtimes(albumId, folderId, folderPath, onFirstBatch, firstBatchSize) {
   try {
     const result = await invoke('sync_album_folder_mtimes', {
+      libraryId: libConfig._libraryId,
       albumId,
       folderId,
       folderPath,
+      firstBatchSize,
+      onFirstBatch: new Channel(typeof onFirstBatch === 'function' ? onFirstBatch : () => {}),
       groupRawJpegPairs: Boolean(config.settings.groupRawJpegPairs),
     });
     if (result) {
@@ -1273,6 +1277,22 @@ export async function batchDeleteFiles(files, permanently = false, selection = n
     console.error('batchDeleteFiles error:', error);
     throw error;
   }
+}
+
+export function previewGeoLocation(latitude, longitude) {
+  return invoke('preview_geo_location', { latitude, longitude });
+}
+
+export function searchGeoLocations(query, limit = 12) {
+  return invoke('search_geo_locations', { query, limit });
+}
+
+export function previewNativeCapture(libraryId, fileId) {
+  return invoke('preview_native_capture', { libraryId, fileId });
+}
+
+export function editCaptureMetadata(libraryId, fileIds, changes) {
+  return invoke('edit_capture_metadata', { libraryId, fileIds, changes });
 }
 
 export function editFileMetadata(libraryId, fileIds, changes) {
@@ -1720,6 +1740,17 @@ export async function deleteTag(tagId) {
   return null;
 }
 
+// delete multiple tags
+export async function deleteTags(tagIds) {
+  try {
+    const result = await invoke('delete_tags', { tagIds });
+    return result;
+  } catch (error) {
+    console.error('Failed to delete tags:', error);
+  }
+  return null;
+}
+
 // get tags for a file
 export async function getTagsForFile(fileId) {
   try {
@@ -1986,23 +2017,13 @@ export async function cancelIndexing(albumId) {
   }
 }
 
-export async function getIndexRecoveryInfo() {
+export async function getIndexRecoveryInfo(albumId) {
   try {
-    return await invoke('get_index_recovery_info');
+    return await invoke('get_index_recovery_info', { albumId });
   } catch (error) {
     console.error('getIndexRecoveryInfo error:', error);
   }
   return null;
-}
-
-export async function clearIndexRecoveryInfo() {
-  try {
-    await invoke('clear_index_recovery_info');
-    return true;
-  } catch (error) {
-    console.error('Failed to clear index recovery info:', error);
-  }
-  return false;
 }
 
 // listen index progress
