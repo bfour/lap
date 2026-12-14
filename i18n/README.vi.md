@@ -12,7 +12,7 @@
   </p>
 </div>
 
-[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | Tiếng Việt | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | Tiếng Việt | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 Lap là trình quản lý ảnh miễn phí, mã nguồn mở, ưu tiên xử lý cục bộ cho macOS, Windows và Linux. Sắp xếp thư mục hiện có, tìm kiếm bằng AI trên thiết bị và quản lý thư viện lớn mà không cần tài khoản đám mây hay thuê bao.
 
@@ -20,9 +20,13 @@ Lap là trình quản lý ảnh miễn phí, mã nguồn mở, ưu tiên xử l�
   <p><strong><a href="https://julyx10.github.io/lap/">TRANG WEB CHÍNH THỨC</a> | <a href="https://julyx10.github.io/lap/demos/lap/index.html">DEMO</a></strong></p>
 </div>
 
+> [!IMPORTANT]
+> Hiện tại, trang web chính thức duy nhất của Lap là [julyx10.github.io/lap](https://julyx10.github.io/lap/).
+> `lapphotos.com` không phải trang web chính thức, không liên quan đến dự án Lap và không được dự án ủy quyền hay chứng thực.
+
 ## Tải Lap
 
-Mở [trang phát hành mới nhất](https://github.com/julyx10/lap/releases/latest), sau đó tải tệp phù hợp với hệ thống của bạn:
+Nếu có thể, hãy tải Lap trực tiếp từ [GitHub Releases](https://github.com/julyx10/lap/releases) thay vì các trang web của bên thứ ba.
 
 | Nền tảng | Gói | Ghi chú |
 | :-- | :-- | :-- |
@@ -44,7 +48,7 @@ brew install --cask lap
 <p align="center">
   <img src="../docs/public/screenshots/lap_library.png" alt="Trình quản lý thư viện ảnh cục bộ Lap" width="900">
   <img src="../docs/public/screenshots/lap_map_view.png" alt="Chế độ xem bản đồ Lap" width="900">
-  <img src="../docs/public/screenshots/lap_preview.png" alt="Xem trước ảnh trong Lap" width="900">
+  <img src="../docs/public/screenshots/lap_compare.png" alt="So sánh ảnh với biểu đồ histogram trong Lap" width="900">
 </p>
 
 ## Vì sao chọn Lap

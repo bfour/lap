@@ -197,10 +197,17 @@
             :tooltip="isSyncViewport ? $t('image_viewer.toolbar.sync_viewport_off') : $t('image_viewer.toolbar.sync_viewport_on')"
             @click="$emit('item-action', { action: 'toggle-sync-viewport' })"
           />
+          <TButton
+            :icon="IconChartHistogram"
+            :selected="showHistograms"
+            :tooltip="$t(showHistograms ? 'image_viewer.toolbar.hide_histograms' : 'image_viewer.toolbar.show_histograms')"
+            @click="$emit('item-action', { action: 'toggle-histograms' })"
+          />
         </template>
         <ContextMenu v-if="mode !== 2"
           ref="contextMenuRef"
           :iconMenu="IconMore"
+          :tooltip="$t('info_panel.more')"
           :menuItems="singleFileMenuItems"
           :disabled="fileIndex < 0 || isSlideShow || !canInteract"
           @open-change="handleMenuOpenChange"
@@ -208,9 +215,15 @@
         />
         <IconSeparator v-if="mode !== 2" class="t-icon-size-sm text-base-content/30" />
         <TButton
+          v-if="mode === 2 && showViewerMenu"
+          :icon="IconMore"
+          :tooltip="$t('info_panel.more')"
+          :disabled="fileIndex < 0 || isSlideShow || !canInteract"
+          @click.stop="$emit('viewer-more', $event)"
+        />
+        <TButton
           :icon="!isFullScreen ? IconFullScreen : IconRestoreScreen"
           :tooltip="!isFullScreen ? $t('image_viewer.toolbar.fullscreen') : $t('image_viewer.toolbar.exit_fullscreen')"
-          :disabled="!canInteract"
           :shortcut="shortcut('view.toggleFullscreen')"
           @click="toggleFullScreen"
         />
@@ -224,7 +237,6 @@
           v-if="isFullScreen || (mode === 0 && config.mediaViewer.isPinned)"
           :icon="IconClose"
           :tooltip="$t('image_viewer.toolbar.close')"
-          :disabled="!canInteract"
           @click.stop="$emit('close')"
         />
       </div>
@@ -412,8 +424,10 @@
         @dblclick.stop
       >
         <IconLivePhoto class="h-4 w-4" />
-        <span class="text-xs font-semibold uppercase tracking-wider leading-none">{{ isLivePhoto ? t('image_viewer.live') : t('image_viewer.motion') }}</span>
+        <span class="text-xs font-medium uppercase tracking-wider leading-none">{{ isLivePhoto ? t('image_viewer.live') : t('image_viewer.motion') }}</span>
       </button>
+
+      <slot name="bottom-left" :has-bottom-badge="(Number(file?.file_type) === 3 && !originalUnavailable) || isLivePhotoLike" />
 
       <div
         v-if="file?.file_type === 2"
@@ -507,6 +521,7 @@ import {
   IconWinMaximize,
   IconWinRestore,
   IconLink,
+  IconChartHistogram,
   IconPalette,
   IconVideoPlay,
   IconLivePhoto,
@@ -520,6 +535,7 @@ import { useFileMenuItems } from '@/common/fileMenu';
 const Video = defineAsyncComponent(() => import('@/components/Video.vue'));
 
 const props = defineProps({
+  inCollection: Boolean,
   // 0: quick view, 1: filmstrip, 2: image viewer
   mode: {
     type: Number,
@@ -591,6 +607,7 @@ const props = defineProps({
     type: Boolean,
     default: true
   },
+  showHistograms: { type: Boolean, default: false },
   showSyncViewportControl: {
     type: Boolean,
     default: false,
@@ -614,6 +631,10 @@ const props = defineProps({
   showOverlayNav: {
     type: Boolean,
     default: true
+  },
+  showViewerMenu: {
+    type: Boolean,
+    default: false
   },
   toolbarOnly: {
     type: Boolean,
@@ -692,6 +713,8 @@ const emit = defineEmits([
   'media-dblclick', 
   'viewport-change',
   'view-background-change',
+  'context-menu',
+  'viewer-more',
   'activate',
   'toggle-af-areas',
 ]);
@@ -1247,14 +1270,22 @@ function handleMouseLeave() {
 }
 
 function handleContextMenu(e: MouseEvent) {
-  if (contextMenuRef.value) {
-    contextMenuRef.value.open(e.clientX, e.clientY);
+  e.stopPropagation();
+  if (props.mode === 2) {
+    emit('context-menu', e);
+    return;
   }
+  contextMenuRef.value?.open(e.clientX, e.clientY);
 }
 
 function handleBackgroundContextMenu(e: MouseEvent) {
   const target = e.target as HTMLElement;
   if (target.closest('button')) return;
+  e.stopPropagation();
+  if (props.mode === 2) {
+    emit('context-menu', e);
+    return;
+  }
   backgroundContextMenuRef.value?.open(e.clientX, e.clientY);
 }
 
@@ -1340,6 +1371,7 @@ const zoomIn = () => mediaRef.value?.zoomIn();
 const zoomOut = () => mediaRef.value?.zoomOut();
 const zoomActual = () => mediaRef.value?.zoomActual();
 const rotateView = (delta = 90) => mediaRef.value?.rotateView(delta);
+const seekByStep = (direction: -1 | 1) => mediaRef.value?.seekByStep?.(direction);
 const togglePlay = () => mediaRef.value?.togglePlay?.();
 const getViewportState = () => mediaRef.value?.getViewportState?.();
 const applyViewportState = (viewport: any, silent = false) => {
@@ -1482,6 +1514,7 @@ defineExpose({
   zoomActual,
   rotateView,
   togglePlay,
+  seekByStep,
   toggleAfAreas,
   cycleRawPreview: () => !isLivePhotoPlaying.value && mediaRef.value?.cycleRawPreview?.(),
   getViewportState,
@@ -1525,7 +1558,8 @@ const singleFileMenuItems = computed(() => {
     localeMsg,
     isMac,
     t,
-    (action) => emit('item-action', { action, index: props.fileIndex })
+    (action) => emit('item-action', { action, index: props.fileIndex }),
+    { inCollection: computed(() => props.inCollection) }
   ).value;
 });
 </script>

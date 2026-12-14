@@ -12,7 +12,7 @@
   </p>
 </div>
 
-[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | Español | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | Español | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 Lap es un gestor de fotos gratuito, de código abierto y centrado en el almacenamiento local para macOS, Windows y Linux. Organice carpetas existentes, busque con IA local y gestione grandes bibliotecas sin cuenta en la nube ni suscripción.
 
@@ -20,9 +20,13 @@ Lap es un gestor de fotos gratuito, de código abierto y centrado en el almacena
   <p><strong><a href="https://julyx10.github.io/lap/">SITIO WEB OFICIAL</a> | <a href="https://julyx10.github.io/lap/demos/lap/index.html">DEMO</a></strong></p>
 </div>
 
+> [!IMPORTANT]
+> Actualmente, el único sitio web oficial de Lap es [julyx10.github.io/lap](https://julyx10.github.io/lap/).
+> `lapphotos.com` no es un sitio oficial, no tiene relación con el proyecto Lap y no está autorizado ni respaldado por el proyecto.
+
 ## Descargar Lap
 
-Abra la [página de las últimas versiones](https://github.com/julyx10/lap/releases/latest) y descargue el archivo que corresponda a su sistema:
+Siempre que sea posible, descargue Lap directamente desde [GitHub Releases](https://github.com/julyx10/lap/releases), en lugar de sitios web de terceros.
 
 | Plataforma | Paquete | Nota |
 | :-- | :-- | :-- |
@@ -44,7 +48,7 @@ brew install --cask lap
 <p align="center">
   <img src="../docs/public/screenshots/lap_library.png" alt="Gestor local de biblioteca de fotos Lap" width="900">
   <img src="../docs/public/screenshots/lap_map_view.png" alt="Vista de mapa de Lap" width="900">
-  <img src="../docs/public/screenshots/lap_preview.png" alt="Vista previa de una foto en Lap" width="900">
+  <img src="../docs/public/screenshots/lap_compare.png" alt="Comparación de fotos con histogramas en Lap" width="900">
 </p>
 
 ## Por qué elegir Lap

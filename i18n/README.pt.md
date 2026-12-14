@@ -12,7 +12,7 @@
   </p>
 </div>
 
-[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | Português | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | Português | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
 Lap é um gestor de fotos gratuito, de código aberto e com prioridade ao armazenamento local para macOS, Windows e Linux. Organize pastas existentes, pesquise com IA local e gerencie grandes bibliotecas sem conta na nuvem nem assinatura.
 
@@ -20,9 +20,13 @@ Lap é um gestor de fotos gratuito, de código aberto e com prioridade ao armaze
   <p><strong><a href="https://julyx10.github.io/lap/">SITE OFICIAL</a> | <a href="https://julyx10.github.io/lap/demos/lap/index.html">DEMO</a></strong></p>
 </div>
 
+> [!IMPORTANT]
+> Atualmente, o único site oficial do Lap é [julyx10.github.io/lap](https://julyx10.github.io/lap/).
+> `lapphotos.com` não é um site oficial, não tem vínculo com o projeto Lap e não é autorizado nem endossado pelo projeto.
+
 ## Baixar Lap
 
-Abra a [página de lançamentos recentes](https://github.com/julyx10/lap/releases/latest) e baixe o arquivo que corresponde ao seu sistema:
+Sempre que possível, baixe o Lap diretamente do [GitHub Releases](https://github.com/julyx10/lap/releases), em vez de sites de terceiros.
 
 | Plataforma | Pacote | Nota |
 | :-- | :-- | :-- |
@@ -44,7 +48,7 @@ Instalou pelo tap `julyx10/lap`? Consulte as [instruções de migração](https:
 <p align="center">
   <img src="../docs/public/screenshots/lap_library.png" alt="Gerenciador local de biblioteca de fotos Lap" width="900">
   <img src="../docs/public/screenshots/lap_map_view.png" alt="Visualização de mapa do Lap" width="900">
-  <img src="../docs/public/screenshots/lap_preview.png" alt="Prévia de uma foto no Lap" width="900">
+  <img src="../docs/public/screenshots/lap_compare.png" alt="Comparação de fotos com histogramas no Lap" width="900">
 </p>
 
 ## Por que Lap

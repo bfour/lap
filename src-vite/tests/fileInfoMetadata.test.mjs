@@ -20,12 +20,28 @@ test('searchable source metadata displays the indexed values, including empty va
   assert.deepEqual(rows({}).map(row => row.value), keys.map(() => ''));
 });
 function section(key) {
-  const title = source.indexOf(`$t('file_info.${key}')`);
-  assert.ok(title > 0);
-  const start = key === 'organization' ? source.lastIndexOf('      <div class=', source.lastIndexOf('        <div class=', title) - 1) : source.lastIndexOf('      <div ', title);
-  const end = source.indexOf('\n      </div>', title) + '\n      </div>'.length;
-  assert.ok(start >= 0 && end > title);
-  return source.slice(start, end);
+  const markers = {
+    organization: '<!-- Organization -->',
+    camera_settings: '<!-- Camera Settings (MakerNotes) -->',
+    source_metadata: '<!-- Source Metadata -->',
+  };
+  const marker = markers[key];
+  assert.ok(marker, `unknown section: ${key}`);
+  const markerIndex = source.indexOf(marker);
+  assert.ok(markerIndex >= 0, `${key} marker not found`);
+  const start = source.indexOf('<div', markerIndex);
+  assert.ok(start >= 0, `${key} section start not found`);
+
+  const tagPattern = /<div\b[^>]*>|<\/div>/g;
+  tagPattern.lastIndex = start;
+  let depth = 0;
+  for (let match = tagPattern.exec(source); match; match = tagPattern.exec(source)) {
+    depth += match[0].startsWith('</') ? -1 : 1;
+    if (depth === 0) {
+      return source.slice(start, tagPattern.lastIndex);
+    }
+  }
+  throw new Error(`${key} section is unbalanced`);
 }
 async function render(key, overrides = {}) {
   const context = {
@@ -117,13 +133,13 @@ test('altitude accepts sea level and negative elevations but not missing or inva
   for (const altitude of [null, undefined, '', ' ', NaN, Infinity, 'bad']) assert.equal(valid(altitude), false);
 });
 
-function detailsFixture(file = { id: 1, file_path: '/1.jpg', e_title: 'DB title' }, fieldVisible = () => true) {
+function detailsFixture(file = { id: 1, file_path: '/1.jpg', e_title: 'DB title' }, fieldVisible = key => !key.startsWith('cameraSettings.')) {
   const props = reactive({ fileInfo: file });
   const pending = [], calls = [], timers = [];
   const deps = {
     props, ref, computed, fieldVisible, displayField: key => fieldVisible(key), libConfig: { _libraryId: 'test' }, t: key => key,
     isOriginalUnavailable: file => file?.album_accessible === false,
-    showSourceMetadataPanel: ref(true), showMetadataPanel: ref(true), showMapPanel: ref(false),
+    showSourceMetadataPanel: ref(true), showMetadataPanel: ref(true), showCameraSettingsPanel: ref(false), showMapPanel: ref(false),
     generalFileInfo: ref({}), refreshingFile: ref(null),
     activeInfoKey: { get value() { return `test:${props.fileInfo.id}`; } },
     setTimeout: callback => { const timer = { callback }; timers.push(timer); return timer; },
@@ -240,7 +256,7 @@ test('field choices allow no fields and reject unknown fields', async () => {
   assert.deepEqual(module.normalizeFileInfoFields(['unknown', 'source.software', 'source.software']), ['source.software']);
   assert.deepEqual(module.normalizeFileInfoFields(undefined), module.normalizeFileInfoFields(module.defaultFileInfoFields));
   assert.equal(module.normalizeFileInfoFields(module.defaultFileInfoFields).length, module.defaultFileInfoFields.length);
-  for (const locale of ['en','cs','de','es','fr','hu','it','ja','ko','nl','pl','pt','ru','uk','vi','zh-CN','zh-TW']) {
+  for (const locale of ['en','ar','cs','de','es','fr','hu','it','ja','ko','nl','pl','pt','ru','tr','uk','vi','zh-CN','zh-TW']) {
     const messages = JSON.parse(await readFile(new URL(`../src/locales/${locale}.json`, import.meta.url), 'utf8'));
     for (const group of module.fileInfoFieldGroups) {
       for (const key of [group.label, ...group.fields.map(field => field.label)].filter(key => key !== 'GPS')) {
@@ -274,8 +290,8 @@ test('auto-hide removes empty sections while retaining sections with selected co
     displayField: (key, value) => selected.has(key) && value != null && String(value).trim() !== '',
     fieldVisible: key => selected.has(key), hasVisibleFields: () => true,
     cameraText: ref(''), captureTimeText: ref(''), exposureText: ref(''), props: { fileInfo: {} },
-    captureDetailRows: ref([]), locationDetailRows: ref([]), sourceDetailRows: ref([]),
-    hasCoordinates: ref(false), hasAltitude: ref(false), formatGeoLocation: () => '',
+    captureDetailRows: ref([]), locationMetadata: ref([]), locationDetailRows: ref([]), sourceDetailRows: ref([]),
+    hasCoordinates: ref(false), hasAltitude: ref(false), formatGeoLocation: () => '', locale: ref('en'),
   };
   const sections = new Function(...Object.keys(deps), `${source.slice(start, end)}; return [hasCaptureInfo, hasLocationInfo, hasSourceMetadata];`)(...Object.values(deps));
   assert.deepEqual(sections.map(section => section.value), [false, false, false]);
@@ -283,6 +299,36 @@ test('auto-hide removes empty sections while retaining sections with selected co
   deps.hasAltitude.value = true;
   deps.sourceDetailRows.value = [{ key: 'title', value: 'Title' }];
   assert.deepEqual(sections.map(section => section.value), [true, true, true]);
+  deps.hasAltitude.value = false;
+  assert.equal(sections[1].value, false);
+  deps.locationMetadata.value = [{ key: 'e_city', value: 'Kyoto' }];
+  assert.equal(sections[1].value, true);
+});
+
+test('IPTC Core location fields stay hidden in default preset and appear when enabled', async () => {
+  const registry = await readFile(new URL('../src/common/fileInfoFields.ts', import.meta.url), 'utf8');
+  const module = await import(`data:text/javascript;base64,${Buffer.from(ts.transpile(registry, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext })).toString('base64')}`);
+  const iptcKeys = ['location.e_sublocation', 'location.e_city', 'location.e_state', 'location.e_country', 'location.e_country_code'];
+  for (const key of iptcKeys) {
+    assert.equal(module.defaultFileInfoFields.includes(key), false, `${key} should not be in defaultFileInfoFields`);
+    assert.equal(module.allFileInfoFields.includes(key), true, `${key} should be in allFileInfoFields`);
+  }
+  assert.deepEqual(
+    module.getVisibleEditableMetadataFields(module.defaultFileInfoFields).map(field => field.key),
+    ['e_title', 'comments'],
+  );
+  assert.deepEqual(
+    module.getVisibleEditableMetadataFields([...module.defaultFileInfoFields, 'location.e_city', 'location.e_country_code']).map(field => field.key),
+    ['e_title', 'comments', 'e_city', 'e_country_code'],
+  );
+});
+
+test('EditCaptureMetadataDialog blocks save during reset preview and keeps sync pendingReset', async () => {
+  const dialog = await readFile(new URL('../src/components/EditCaptureMetadataDialog.vue', import.meta.url), 'utf8');
+  assert.match(dialog, /type="submit"[^>]*:disabled="saving \|\| resetting \|\| !canSave"/);
+  assert.match(dialog, /if \(saving\.value \|\| resetting\.value \|\| !canSave\.value\) return;/);
+  assert.match(dialog, /watch\(\[dateInput, action\],[\s\S]*?\{\s*flush:\s*'sync'\s*\}\)/);
+  assert.match(dialog, /@blur="searchOpen = false"/);
 });
 
 
@@ -440,7 +486,7 @@ test('metadata inline Enter is not forwarded to the global rename shortcut', asy
   const app = await readFile(new URL('../src/App.vue', import.meta.url), 'utf8');
   const start = app.indexOf('const handleKeyDown ='), end = app.indexOf('function normalizeScale', start);
   const events = [];
-  const deps = {handleMainWindowScaleShortcut:()=>false,isMac:true,matchesShortcut:()=>false,
+  const deps = {isDedupPaneShortcut:()=>false,DEFAULT_PLATFORM:'mac',config:{shortcutBindings:{}},handleMainWindowScaleShortcut:()=>false,isMac:true,matchesShortcut:()=>false,
     useUIStore:()=>({isInputActive:name=>name==='FileInfo-metadata'}),emit:(...args)=>events.push(args)};
   const handler = new Function(...Object.keys(deps),ts.transpile(app.slice(start,end),{target:ts.ScriptTarget.ES2022})+';return handleKeyDown;')(...Object.values(deps));
   handler({key:'Enter'});
@@ -448,7 +494,7 @@ test('metadata inline Enter is not forwarded to the global rename shortcut', asy
 });
 
 test('dynamic metadata inputs display their draft and update it on native input events', () => {
-  const start = source.indexOf('<component v-if="metadataEdit?.key === field.key"');
+  const start = source.indexOf('<component', source.indexOf('<!-- Metadata -->'));
   const end = source.indexOf('/>',start)+2;
   const render = compile(source.slice(start,end));
   for (const key of ['e_title','comments']) {
@@ -491,4 +537,73 @@ test('failed inline metadata saves restore the original draft for retry', async 
   fail=false;await editor.saveInlineMetadata();
   assert.equal(editor.metadataEdit.value,null);
   assert.deepEqual(calls[1],['library',[10],{e_title:'Draft'}]);
+});
+
+test('camera concepts cover raw fields, remain off by default and share controls', async () => {
+  const source = await readFile(new URL('../src/common/fileInfoFields.ts', import.meta.url), 'utf8');
+  const code = ts.transpile(source.replaceAll('export ', ''), { target: ts.ScriptTarget.ES2022 });
+  const { cameraSettingsFields, cameraSettingsSelectionKey, defaultFileInfoFields, normalizeFileInfoFields } = new Function(`${code}; return { cameraSettingsFields, cameraSettingsSelectionKey, defaultFileInfoFields, normalizeFileInfoFields };`)();
+  assert.equal(cameraSettingsFields.length, 1);
+  assert.equal(defaultFileInfoFields.some(key => key.startsWith('cameraSettings.')), false);
+  assert.equal(cameraSettingsSelectionKey('cameraSettings.filmSimulation'), 'cameraSettings.parameters');
+  assert.equal(cameraSettingsSelectionKey('cameraSettings.pictureProfile'), 'cameraSettings.parameters');
+  assert.equal(cameraSettingsSelectionKey('cameraSettings.dynamicRangeExpansion'), 'cameraSettings.parameters');
+  assert.equal(cameraSettingsSelectionKey('cameraSettings.shadowCorrection'), 'cameraSettings.parameters');
+  const raw = cameraSettingsFields.flatMap(field => field.sources);
+  assert.equal(raw.length, 35);
+  assert.equal(new Set(raw).size, 35);
+  assert.deepEqual(normalizeFileInfoFields(['cameraSettings.filmSimulation']), []);
+});
+
+test('camera settings section is collapsed by default and renders rows when expanded', async () => {
+  const collapsed = await render('camera_settings', {
+    hasCameraSettings: true,
+    showCameraSettingsPanel: false,
+    toggleCameraSettings() {},
+    cameraSettingsDetailRows: [
+      { key: 'filmSimulation', label: 'file_info.detail_fields.filmSimulation', value: 'Classic Chrome' },
+    ],
+  });
+  assert.match(collapsed, /file_info\.camera_settings/);
+  assert.doesNotMatch(collapsed, /Classic Chrome/);
+
+  const expanded = await render('camera_settings', {
+    hasCameraSettings: true,
+    showCameraSettingsPanel: true,
+    toggleCameraSettings() {},
+    cameraSettingsDetailRows: [
+      { key: 'filmSimulation', label: 'file_info.detail_fields.filmSimulation', value: 'Classic Chrome' },
+      { key: 'dynamicRange', label: 'file_info.detail_fields.dynamicRange', value: 'Auto (DR100)' },
+    ],
+  });
+  assert.match(expanded, /Classic Chrome/);
+  assert.match(expanded, /Auto \(DR100\)/);
+
+  const hidden = await render('camera_settings', {
+    hasCameraSettings: false,
+    showCameraSettingsPanel: false,
+    toggleCameraSettings() {},
+    cameraSettingsDetailRows: [],
+  });
+  assert.doesNotMatch(hidden, /file_info\.camera_settings/);
+});
+
+test('selected camera settings load even when their section is collapsed', () => {
+  const f = detailsFixture(undefined, key => key.startsWith('cameraSettings.'));
+  f.state.changeFile(['test', 1], undefined);
+  assert.equal(f.pending.length, 1);
+  assert.equal(f.pending[0].args.section, 'cameraSettings');
+});
+
+test('camera fields follow manufacturer scope and unknown makes show only actual values', async () => {
+  const source = await readFile(new URL('../src/common/fileInfoFields.ts', import.meta.url), 'utf8');
+  const code = ts.transpile(source.replaceAll('export ', ''), { target: ts.ScriptTarget.ES2022 });
+  const applies = new Function(`${code}; return cameraSettingsFieldApplies;`)();
+  assert.equal(applies('filmSimulation', 'FUJIFILM', ''), true);
+  assert.equal(applies('pictureStyle', 'FUJIFILM', ''), false);
+  assert.equal(applies('pictureStyle', 'Canon', ''), true);
+  assert.equal(applies('grainEffect', 'OM Digital Solutions', ''), true);
+  assert.equal(applies('highlightCorrection', 'RICOH', ''), true);
+  assert.equal(applies('filmSimulation', null, ''), false);
+  assert.equal(applies('filmSimulation', null, 'Classic Chrome'), true);
 });

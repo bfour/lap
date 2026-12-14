@@ -1,56 +1,20 @@
 <template>
 
   <div class="sidebar-panel">
-    <div class="sidebar-panel-header">
-      <div class="sidebar-header-tabs" role="tablist" :aria-label="props.titlebar">
-        <button
-          v-for="tab in cameraTabs"
-          :key="tab.value"
-          type="button"
-          role="tab"
-          class="sidebar-header-tab"
-          :class="{ 'tab-active': activeTab === tab.value }"
-          :aria-selected="activeTab === tab.value"
-          @click="setActiveTab(tab.value)"
-        >
-          {{ tab.label }}<template v-if="tab.count > 0"> ({{ tab.count.toLocaleString() }})</template>
-        </button>
-      </div>
-      <SortMenuButton v-model="config.settings.cameraSort" kind="category" />
-    </div>
+    <PanelHeader
+      :tabs="cameraTabs"
+      :modelValue="activeTab"
+      :ariaLabel="props.titlebar"
+      @update:modelValue="val => setActiveTab(val as 'camera' | 'lens')"
+    >
+      <template #actions>
+        <SortMenuButton v-model="config.settings.cameraSort" kind="category" />
+      </template>
+    </PanelHeader>
 
     <!-- search -->
     <div v-if="activeItems.length > 0" class="mx-1 mb-2 px-1 shrink-0">
-      <div
-        :class="[
-          'h-8 flex items-center rounded-box transition-colors bg-base-100/40',
-          isSearchFocused ? 'border-2 border-primary' : 'border border-base-content/10 hover:border-base-content/30',
-        ]"
-        @click="searchInputRef?.focus()"
-      >
-        <IconSearch
-          class="ml-2 w-4 h-4 shrink-0"
-          :class="isSearchFocused ? 'text-primary/70' : 'text-base-content/30'"
-        />
-        <input
-          ref="searchInputRef"
-          type="text"
-          v-model="search"
-          :placeholder="activeTab === 'lens' ? $t('menu.camera_panel.lens_search') : $t('menu.camera_panel.camera_search')"
-          class="w-full min-w-0 bg-transparent border-none focus:ring-0 px-2 text-sm placeholder-base-content/30 focus:outline-none"
-          maxlength="255"
-          @focus="isSearchFocused = true"
-          @blur="isSearchFocused = false"
-        />
-        <button
-          v-if="search"
-          type="button"
-          class="mr-1 p-1 rounded-box text-base-content/30 hover:text-base-content/70"
-          @click.stop="search = ''; searchInputRef?.focus()"
-        >
-          <IconClose class="w-4 h-4" />
-        </button>
-      </div>
+      <SearchInput v-model="search" :placeholder="activeTab === 'lens' ? $t('menu.camera_panel.lens_search') : $t('menu.camera_panel.camera_search')" :maxlength="255" />
     </div>
 
     <div v-if="sortedItems.length > 0" class="flex-1 overflow-x-hidden overflow-y-auto">
@@ -93,7 +57,7 @@
     </div>
 
     <!-- Display message if no data are found -->
-    <div v-else-if="!isLoadingCameraInfo" class="mt-2 px-2 flex flex-col items-center justify-center text-base-content/30">
+    <div v-else-if="!isLoadingCameraInfo" class="sidebar-empty text-sm">
       <span class="text-sm text-center">{{ search ? (activeTab === 'lens' ? $t('tooltip.not_found.lens') : $t('tooltip.not_found.camera')) : $t('tooltip.not_found.camera_hint') }}</span>
     </div>
   </div>
@@ -102,6 +66,8 @@
 
 
 <script setup lang="ts">
+import SearchInput from '@/components/SearchInput.vue';
+import PanelHeader from '@/components/PanelHeader.vue';
 
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -110,7 +76,7 @@ import { config, libConfig } from '@/common/config';
 import { getCameraInfo, getLensInfo } from '@/common/api';
 import { useLibraryChangeRefresh } from '@/composables/useLibraryChangeRefresh';
 import { SIDEBAR } from '@/common/constants';
-import { IconCamera, IconCameraAperture, IconRight, IconSearch, IconClose } from '@/common/icons';
+import { IconCamera, IconCameraAperture, IconRight } from '@/common/icons';
 import SortMenuButton from './SortMenuButton.vue';
 
 const props = defineProps({
@@ -125,8 +91,6 @@ const localeMsg = computed(() => messages.value[locale.value] as any);
 const cameras = ref<any[]>([]);
 const lenses = ref<any[]>([]);
 const search = ref('');
-const searchInputRef = ref<HTMLInputElement | null>(null);
-const isSearchFocused = ref(false);
 const isLoadingCameraInfo = ref(true);
 let isCameraMounted = true;
 let cameraRequestVersion = 0;

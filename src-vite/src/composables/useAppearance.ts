@@ -1,6 +1,6 @@
 import { computed, onScopeDispose, ref, watch } from 'vue';
 import { useConfigStore } from '@/stores/configStore';
-import { setTheme } from '@/common/utils';
+import { applyTheme, findTheme, sanitizeThemeOverrides, type ThemeAppearance, type ThemeOverrides } from '@/common/themes';
 
 // Keep the saved mode (0: light, 1: dark, 2: system) separate from the displayed mode.
 export function useAppearance() {
@@ -24,11 +24,21 @@ export function useAppTheme() {
   const config = useConfigStore();
   const appearance = useAppearance();
 
+  const resolved = computed<ThemeAppearance>(() => appearance.value === 0 ? 'light' : 'dark');
+  const overrides = computed<ThemeOverrides>(() => sanitizeThemeOverrides(config.settings.customThemes));
+
   watch(
-    [appearance, () => config.settings.lightTheme, () => config.settings.darkTheme],
-    ([mode, lightTheme, darkTheme]) => {
-      setTheme(mode, mode === 0 ? lightTheme : darkTheme);
+    [
+      resolved,
+      () => config.settings.lightThemeId,
+      () => config.settings.darkThemeId,
+      overrides,
+    ],
+    ([mode, lightThemeId, darkThemeId, map]) => {
+      const selectedId = mode === 'light' ? lightThemeId : darkThemeId;
+      const theme = findTheme(selectedId, mode);
+      applyTheme(theme, map[theme.id]);
     },
-    { immediate: true },
+    { immediate: true, deep: true },
   );
 }

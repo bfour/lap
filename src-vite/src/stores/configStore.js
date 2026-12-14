@@ -32,6 +32,16 @@ export const useConfigStore = defineStore('configStore', {
       width: 320,                 // left pane width
     },
 
+    libraryPanel: {
+      today: true,
+      recent: true,
+      favorites: true,
+      ratings: true,
+      culling: true,
+      subjects: true,
+      collections: true,
+    },
+
     collectionTray: {
       expanded: false,            // show collection tray in left pane
       height: 220,                // expanded tray height (px)
@@ -51,17 +61,17 @@ export const useConfigStore = defineStore('configStore', {
     },
 
     infoPanel: {
-      assignTagsListHeight: 240, // inline tag list height in pixels (minimum four rows)
       fields: [...defaultFileInfoFields],
       hideEmptyFields: false,
       showPreview: true,         // show preview thumbnail
-      previewMode: 'thumbnail',  // preview section mode ('thumbnail' | 'histogram')
+      showHistogram: false,      // show histogram below the preview thumbnail
       previewScale: 1,           // preview thumbnail scale (1, 0.5, 0.25)
       histogramChannels: 15,     // histogram channel mask (L=1, R=2, G=4, B=8; 0=none, 15=all)
       showOrganization: true,   // show catalog organization
       showSourceMetadata: false, // show original file metadata
       showBasicInfo: true,       // show basic info
       showMetadata: true,        // show metadata
+      showCameraSettings: false, // show camera MakerNotes settings
       showMap: true,             // show map
       mapTheme: 0,               // 0: standard, 2: satellite
     },
@@ -92,6 +102,7 @@ export const useConfigStore = defineStore('configStore', {
     },
 
     video: {
+      seekStepSeconds: 5,     // Video.js supports skip steps of 5, 10, or 30 seconds.
       muted: false,           // video muted
       volume: 1.0,            // video volume (0.0-1.0)
     },
@@ -134,6 +145,7 @@ export const useConfigStore = defineStore('configStore', {
 
     imageViewer: {
       isSyncViewport: false,    // sync viewport
+      showHistograms: false,    // show histograms in Compare
       isFullScreen: false,      // native fullscreen in image viewer window
     },
 
@@ -151,8 +163,9 @@ export const useConfigStore = defineStore('configStore', {
       languageInitialized: false, // match system language once, then preserve the saved choice
       dateTimeFormat: 0,          // date/time locale source (0: follow system region, 1: follow app language)
       appearance: 2,              // appearance (0: light; 1: dark; 2: follow system)
-      lightTheme: 0,              // light theme color index
-      darkTheme: 0,               // dark theme color index
+      lightThemeId: 'light',      // stable light theme id
+      darkThemeId: 'dark',        // stable dark theme id
+      customThemes: {},           // per-theme color overrides keyed by built-in theme id
       scale: 1,                   // root font-size scale
       showToolTip: true,          // show button tooltip
       statusBarFields: null,
@@ -189,9 +202,11 @@ export const useConfigStore = defineStore('configStore', {
         viewMode: 'grid',        // grid | filmstrip | map
         scaling: 1,              // 0: Fit Entire Image, 1: Crop to Fill, 2: Stretch to Fill
         thumbnailCorners: 0,     // 0: Follow theme, 1: Square
+        spacing: 1,              // 0: Compact (existing spacing), 1: Comfortable, 2: Spacious
         labelPrimary: 1,         // card view: primary label (1: Name)
         labelSecondary: 3,       // card view: secondary label (3: Dimension)
         thumbnailBadge: 0,       // thumbnail badge (0: empty, 1: file format, 2: ISO, 3: shutter, 4: aperture, 5: focal length, 6: exposure)
+        hoverInfoTooltip: false, // basic file info tooltip when the pointer rests on a thumbnail (toggle with H)
         previewPosition: 1,      // filmstrip view: preview position (0: top, 1: bottom, 2: left, 3: right)
       },
       
@@ -229,6 +244,8 @@ export const useConfigStore = defineStore('configStore', {
         clusterThresholdIndex: 2, // Default: Medium
       },
       importXmpSidecars: true,
+      defaultCreator: '',
+      defaultCopyright: '',
     },
   }),
 
@@ -289,11 +306,16 @@ export const useConfigStore = defineStore('configStore', {
     setAppearance(appearance) {
       this.settings.appearance = appearance;
     },
-    setLightTheme(lightTheme) {
-      this.settings.lightTheme = lightTheme;
+    setLightThemeId(lightThemeId) {
+      this.settings.lightThemeId = lightThemeId;
     },
-    setDarkTheme(darkTheme) {
-      this.settings.darkTheme = darkTheme;
+    setDarkThemeId(darkThemeId) {
+      this.settings.darkThemeId = darkThemeId;
+    },
+    setCustomThemes(customThemes) {
+      this.settings.customThemes = (customThemes && typeof customThemes === 'object' && !Array.isArray(customThemes))
+        ? customThemes
+        : {};
     },
     setScale(scale) {
       this.settings.scale = scale;
@@ -409,6 +431,9 @@ export const useConfigStore = defineStore('configStore', {
     setGridThumbnailCorners(thumbnailCorners) {
       this.settings.grid.thumbnailCorners = thumbnailCorners;
     },
+    setGridSpacing(spacing) {
+      this.settings.grid.spacing = spacing;
+    },
     setGridLabelPrimary(gridLabelPrimary) {
       this.settings.grid.labelPrimary = gridLabelPrimary;
     },
@@ -417,6 +442,9 @@ export const useConfigStore = defineStore('configStore', {
     },
     setGridThumbnailBadge(thumbnailBadge) {
       this.settings.grid.thumbnailBadge = thumbnailBadge;
+    },
+    setGridHoverInfoTooltip(hoverInfoTooltip) {
+      this.settings.grid.hoverInfoTooltip = hoverInfoTooltip;
     },
 
     // image view settings
@@ -503,6 +531,24 @@ export const useConfigStore = defineStore('configStore', {
             settings.fileDeleteBehavior = settings.deletePermanently === true ? 'permanent' : 'trash';
           }
           delete settings.deletePermanently;
+          // Theme IDs replace the old numeric theme indexes. Old numeric
+          // selections are intentionally ignored (no historical migration).
+          if (typeof settings.lightThemeId !== 'string') settings.lightThemeId = 'light';
+          if (typeof settings.darkThemeId !== 'string') settings.darkThemeId = 'dark';
+          if (!settings.customThemes || typeof settings.customThemes !== 'object' || Array.isArray(settings.customThemes)) {
+            settings.customThemes = {};
+          }
+          delete settings.lightTheme;
+          delete settings.darkTheme;
+        }
+        const info = state?.infoPanel;
+        if (info) {
+          // The thumbnail is always shown now; only the histogram is optional.
+          if (info.previewMode === 'histogram') info.showHistogram = true;
+          else if (info.previewMode === 'thumbnail') info.showHistogram = false;
+          delete info.previewMode;
+          delete info.showThumbnail;
+          delete info.previewRestore;
         }
         return state;
       },

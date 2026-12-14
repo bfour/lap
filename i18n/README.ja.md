@@ -12,7 +12,7 @@
   </p>
 </div>
 
-[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | 日本語 | [한국어](README.ko.md)
+[English](../README.md) | [Česky](README.cs.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Magyar](README.hu.md) | [Nederlands](README.nl.md) | [Polski](README.pl.md) | [Português](README.pt.md) | [Türkçe](README.tr.md) | [Русский](README.ru.md) | [Українська](README.uk.md) | [Tiếng Việt](README.vi.md) | [中文简体](README.zh-CN.md) | [中文繁體](README.zh-TW.md) | 日本語 | [한국어](README.ko.md)
 
 Lap は macOS、Windows、Linux 用の無料でオープンソースのローカルファースト写真管理アプリです。既存のフォルダーを整理し、ローカル AI で検索できます。クラウドアカウントやサブスクリプションは不要です。
 
@@ -20,9 +20,13 @@ Lap は macOS、Windows、Linux 用の無料でオープンソースのローカ
   <p><strong><a href="https://julyx10.github.io/lap/">公式サイト</a> | <a href="https://julyx10.github.io/lap/demos/lap/index.html">デモ</a></strong></p>
 </div>
 
+> [!IMPORTANT]
+> 現在、Lap の唯一の公式サイトは [julyx10.github.io/lap](https://julyx10.github.io/lap/) です。
+> `lapphotos.com` は公式サイトではなく、Lap プロジェクトとは無関係であり、プロジェクトによる承認や推奨も受けていません。
+
 ## Lapをダウンロード
 
-[最新のリリースページ](https://github.com/julyx10/lap/releases/latest)を開き、お使いのシステムに合ったファイルをダウンロードしてください：
+可能な限り、第三者のサイトではなく [GitHub Releases](https://github.com/julyx10/lap/releases) から直接 Lap をダウンロードしてください。
 
 | プラットフォーム | パッケージ | 備考 |
 | :-- | :-- | :-- |
@@ -44,7 +48,7 @@ brew install --cask lap
 <p align="center">
   <img src="../docs/public/screenshots/lap_library.png" alt="Lap のローカルフォトライブラリ管理" width="900">
   <img src="../docs/public/screenshots/lap_map_view.png" alt="Lap のマップビュー" width="900">
-  <img src="../docs/public/screenshots/lap_preview.png" alt="Lap の写真プレビュー" width="900">
+  <img src="../docs/public/screenshots/lap_compare.png" alt="Lap のヒストグラム付き写真比較" width="900">
 </p>
 
 ## Lapを選ぶ理由

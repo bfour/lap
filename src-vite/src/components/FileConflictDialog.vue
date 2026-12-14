@@ -1,5 +1,5 @@
 <template>
-  <ModalDialog :title="$t('msgbox.file_conflict.title')" :width="440" position-key="file-conflict" @cancel="resolve('skip')">
+  <ModalDialog class="w-110" :title="$t('msgbox.file_conflict.title')" position-key="file-conflict" @cancel="resolve('skip')">
     <p class="text-sm whitespace-pre-line wrap-break-word">
       {{ $t('msgbox.file_conflict.message', { name, destination }) }}
     </p>
@@ -9,16 +9,16 @@
       <span>{{ $t('msgbox.file_conflict.apply_all') }}</span>
     </label>
 
-    <div class="mt-5 flex justify-end gap-2">
-      <button class="px-3 py-1 rounded-box hover:bg-base-100 cursor-pointer" @click="resolve('skip')">
+    <div class="mt-5 flex justify-end gap-4">
+      <button class="t-button-default" @click="resolve('skip')">
         {{ $t('msgbox.file_conflict.skip') }}
       </button>
-      <button class="px-3 py-1 rounded-box hover:bg-base-100 cursor-pointer" @click="resolve('keep_both')">
+      <button class="t-button-default" @click="resolve('keep_both')">
         {{ $t('msgbox.file_conflict.keep_both') }}
       </button>
       <button
         v-if="allowReplace"
-        class="px-3 py-1 rounded-box bg-error text-error-content hover:bg-error/90 cursor-pointer"
+        class="t-button-error"
         @click="resolve('replace')"
       >
         {{ $t('msgbox.file_conflict.replace') }}

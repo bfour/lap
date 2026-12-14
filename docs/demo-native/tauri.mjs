@@ -18,6 +18,9 @@ try {
   const saved = JSON.parse(localStorage.getItem(KEY));
   if (saved?.photos?.length) db = saved;
 } catch {}
+for (const file of db.photos) {
+  file.added_at ??= Math.floor(Date.now() / 1000) - (file.id - 1) * 4 * 86400;
+}
 db.tagNames ||= [...new Set(db.photos.flatMap((p) => p.tags))];
 db.tagParents ||= {};
 if (!db.tagNames.includes("Outdoors") && !db.tagNames.includes(null)) {
@@ -121,6 +124,8 @@ function nativeFile(p) {
     geo_name: p.location,
     geo_admin1: p.location,
     geo_cc: { Austria: "AT", Italy: "IT", Switzerland: "CH" }[p.location],
+    e_date_time: p.date.replace("T", " ").slice(0, 19),
+    ...p.capture,
     file_path: folderPath(p.folder) + "/" + p.name,
     album_id: p.album,
     album_name: a?.name || "Sample album",
@@ -180,6 +185,9 @@ function query(params = {}, collectionId) {
     list = list.filter((f) =>
       folderPath(f.folder).startsWith(p.search_all_subfolders),
     );
+  if (p.added_since > 0) {
+    list = list.filter((file) => file.added_at >= p.added_since);
+  }
   if (p.is_favorite) list = list.filter((f) => f.favorite);
   if (Number(p.rating) >= 0)
     list = list.filter((f) => f.rating === Number(p.rating));
@@ -210,6 +218,25 @@ function query(params = {}, collectionId) {
     list = list.filter(
       (f) => ((f.type === "RAW" ? 4 : 1) & p.search_file_type) !== 0,
     );
+  if (p.browser_filters) {
+    const filters = p.browser_filters;
+    list = list.filter((f) => {
+      if ([0, 1].includes(filters.favorite) && Number(f.favorite) !== filters.favorite) return false;
+      const rating = Number(filters.rating ?? -1);
+      if (rating === -2 && f.rating <= 0) return false;
+      if (rating >= 0) {
+        const op = rating === 0 ? 'eq' : (filters.ratingOp || 'gte');
+        if (op === 'eq' && f.rating !== rating) return false;
+        if (op === 'gte' && f.rating < rating) return false;
+        if (op === 'lte' && f.rating > rating) return false;
+      }
+      if ([0, 1, 2].includes(filters.culling)
+        && ({ pick: 1, reject: 2, unreviewed: 0 })[f.culling] !== filters.culling) return false;
+      if (filters.tags === 0 && f.tags.length > 0) return false;
+      if (filters.tags === 1 && f.tags.length === 0) return false;
+      return true;
+    });
+  }
   if (p.rules?.length)
     list = list.filter((f) => {
       const results = p.rules.map((r) => {
@@ -447,6 +474,7 @@ export const once = async (name, fn) => {
   });
   return off;
 };
+export const demoWindowSearch = ref("");
 const windows = new Map();
 function makeWindow(label = "main") {
   const noop = async () => {};
@@ -510,6 +538,7 @@ function makeWindow(label = "main") {
 export class WebviewWindow {
   constructor(label, options) {
     const win = makeWindow(label);
+    demoWindowSearch.value = new URL(options?.url || "", location.href).search;
     windows.set(label, win);
     if (options?.width && options?.height)
       overlayBounds.value = { width: options.width, height: options.height };
@@ -749,6 +778,9 @@ export async function invoke(command, args = {}) {
           p.date.slice(5) ===
           `${String(new Date().getMonth() + 1).padStart(2, "0")}-${String(new Date().getDate()).padStart(2, "0")}`,
       ),
+      recentlyAdded: count(
+        (file) => file.added_at >= Math.floor(Date.now() / 1000) - 30 * 86400,
+      ),
       rated: count((p) => p.rating > 0),
       unrated: count((p) => !p.rating),
       ...Object.fromEntries(
@@ -787,10 +819,12 @@ export async function invoke(command, args = {}) {
       0,
     ];
   }
-  if (command === "list_album_subfolders")
-    return db.folders
-      .map((f) => folderPath(f.id))
-      .filter((path) => path.startsWith(args.path + "/"));
+  if (command === "list_album_subfolders") {
+    const prefix = args.path.replace(/\/$/, "") + "/";
+    const names = [...new Set(db.folders.map(f => folderPath(f.id))
+      .filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length).split("/")[0]))];
+    return names.map(name => ({ name, has_subfolders: db.folders.some(f => folderPath(f.id).startsWith(prefix + name + "/")) }));
+  }
   if (command === "recount_album")
     return nativeAlbum(
       db.albums.find((a) => a.id === args.albumId) || db.albums[0],
@@ -906,6 +940,68 @@ export async function invoke(command, args = {}) {
     }
     changed();
     return null;
+  }
+  if (command === "preview_geo_location") {
+    const lat = Number(args.latitude);
+    const lon = Number(args.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      return { geo_name: null, geo_admin1: null, geo_admin2: null, geo_cc: null };
+    }
+    return {
+      geo_name: `${lat.toFixed(2)}, ${lon.toFixed(2)}`,
+      geo_admin1: null,
+      geo_admin2: null,
+      geo_cc: null,
+    };
+  }
+  if (command === "edit_capture_metadata") {
+    const changes = args.changes || {};
+    const results = [];
+    for (const id of args.fileIds || []) {
+      const file = photo(id);
+      if (!file || file.deleted) throw new Error("Sample file no longer exists.");
+      const baseTime = file.capture?.taken_date ?? Math.floor(Date.parse(file.date) / 1000);
+      const next = {
+        e_date_time: file.capture?.e_date_time ?? new Date(baseTime * 1000).toISOString().replace("T", " ").slice(0, 19),
+        taken_date: file.capture?.taken_date !== undefined ? file.capture.taken_date : baseTime,
+        gps_latitude: file.capture?.gps_latitude !== undefined ? file.capture.gps_latitude : 48.23 + file.id * 0.002,
+        gps_longitude: file.capture?.gps_longitude !== undefined ? file.capture.gps_longitude : 15.33 + file.id * 0.003,
+        gps_altitude: file.capture?.gps_altitude !== undefined ? file.capture.gps_altitude : null,
+        geo_name: file.capture?.geo_name !== undefined ? file.capture.geo_name : file.location,
+        geo_admin1: file.capture?.geo_admin1 !== undefined ? file.capture.geo_admin1 : file.location,
+        geo_admin2: file.capture?.geo_admin2 !== undefined ? file.capture.geo_admin2 : null,
+        geo_cc: file.capture?.geo_cc !== undefined ? file.capture.geo_cc : ({ Austria: "AT", Italy: "IT", Switzerland: "CH" }[file.location] || null),
+      };
+      if (changes.dateMode === "set") {
+        const ts = Number(changes.takenDate);
+        next.taken_date = ts;
+        next.e_date_time = new Date(ts * 1000).toISOString().replace("T", " ").slice(0, 19);
+      } else if (changes.dateMode === "shift" && next.taken_date != null) {
+        const ts = Number(next.taken_date) + Number(changes.dateOffsetSecs || 0);
+        next.taken_date = ts;
+        next.e_date_time = new Date(ts * 1000).toISOString().replace("T", " ").slice(0, 19);
+      } else if (changes.dateMode === "clear") {
+        next.taken_date = null;
+        next.e_date_time = null;
+      }
+      if (changes.gpsMode === "set") {
+        next.gps_latitude = Number(changes.latitude);
+        next.gps_longitude = Number(changes.longitude);
+        next.gps_altitude = changes.altitude != null ? Number(changes.altitude) : null;
+      } else if (changes.gpsMode === "clear") {
+        next.gps_latitude = null;
+        next.gps_longitude = null;
+        next.gps_altitude = null;
+        next.geo_name = null;
+        next.geo_admin1 = null;
+        next.geo_admin2 = null;
+        next.geo_cc = null;
+      }
+      file.capture = next;
+      results.push({ id: file.id, ...next });
+    }
+    changed();
+    return results;
   }
   if (command === "get_file_metadata_details") {
     if (!p) return {};
@@ -1355,6 +1451,18 @@ export async function invoke(command, args = {}) {
   )
     return { activeModel: args.model || 0, multilingualAvailable: true };
   if (command === "get_thumbnail_cache_location") return { ...thumbnailCacheLocation };
+  if (command === "get_thumbnail_cache_size") {
+    return live().length * 128 * 1024;
+  }
+  if (command === "get_library_info") {
+    const files = query({});
+    return {
+      fileCount: files.length,
+      totalSize: files.reduce((total, file) => total + file.size, 0),
+      dbFileSize: 0,
+      dbFilePath: '/demo/library.db',
+    };
+  }
   if (command === "get_thumbnail_cache_migration_count") return 20;
   if (command === "cancel_thumbnail_cache_migration") {
     const migration = thumbnailCacheMigrations.get(args.operationId);
@@ -1440,6 +1548,7 @@ export async function invoke(command, args = {}) {
       "Sample search matches seeded tags and metadata. No AI model runs online.",
     );
     return live()
+      .filter((p) => !Array.isArray(input.scopeFileIds) || input.scopeFileIds.includes(p.id))
       .filter((p) =>
         origin
           ? p.tags.some((t) => origin.tags.includes(t))
