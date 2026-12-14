@@ -13,14 +13,17 @@ on:
           - macos
           - windows
           - linux
+      publish_prerelease:
+        description: 'Replace matching assets on the public pr-build prerelease'
+        type: boolean
+        default: false
       ref:
         description: "Git ref to build (branch, tag, or SHA)"
         required: false
         type: string
 
 permissions:
-  contents: write
-  issues: write
+  contents: read
 
 concurrency:
   group: pr-build-${{ github.event.pull_request.number || github.ref }}
@@ -520,9 +523,12 @@ jobs:
           if-no-files-found: error
 
   publish-pr-build:
+    permissions:
+      contents: write
     needs: [build-macos, build-windows, build-linux]
     if: |
       always() &&
+      inputs.publish_prerelease &&
       !cancelled() &&
       contains(needs.*.result, 'success')
     runs-on: ubuntu-latest
