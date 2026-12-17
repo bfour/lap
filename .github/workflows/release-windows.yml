@@ -186,7 +186,7 @@ jobs:
           tauriScript: tauri
           args: --verbose --target ${{ matrix.target }} --bundles msi
 
-      - name: Verify MSI runtime prerequisite
+      - name: Verify per-user MSI and runtime prerequisite
         shell: pwsh
         run: |
           $msis = @(Get-ChildItem -Path "src-tauri/target/${{ matrix.target }}/release/bundle/msi" -Filter "*.msi" -File)
