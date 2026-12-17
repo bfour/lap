@@ -20,7 +20,9 @@
   },
   "bundle": {
     "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper" },
       "wix": {
+        "template": "windows/per-user.wxs",
         "fragmentPaths": ["windows/vc-runtime.wxs"],
         "componentGroupRefs": ["LapVcRuntimeCheck"]
       }

@@ -12,6 +12,23 @@ function Query-Row([string]$Sql) {
     return $Record
 }
 
+# PID_WORDCOUNT bit 3 means the package can install without elevated privileges.
+$Summary = $Database.SummaryInformation(0)
+if (($Summary.Property(15) -band 8) -eq 0) {
+    throw 'MSI requests elevated privileges.'
+}
+if (Query-Row 'SELECT `Value` FROM `Property` WHERE `Property` = ''ALLUSERS''') {
+    throw 'MSI must leave ALLUSERS unset for a per-user installation.'
+}
+if (Query-Row 'SELECT `Key` FROM `Registry` WHERE `Root` <> 1') {
+    throw 'MSI registry writes must target HKCU.'
+}
+$Location = Query-Row 'SELECT `Target` FROM `CustomAction` WHERE `Action` = ''SetINSTALLDIR'''
+if (-not $Location -or $Location.StringData(1) -ne '[LocalAppDataFolder]Programs\Lap') {
+    throw 'MSI must install under the current user''s Local AppData folder.'
+}
+Write-Host "Verified limited-privilege MSI at $($Location.StringData(1))"
+
 # Verify the fragment survives linking into the MSI, rather than just compiling.
 $Condition = Query-Row 'SELECT `Condition`, `Description` FROM `LaunchCondition` WHERE `Condition` = ''REMOVE~="ALL" OR LAP_VC_RUNTIME_AVAILABLE'''
 if (-not $Condition -or $Condition.StringData(2) -notlike 'Lap requires Microsoft Visual C++ Runtime*') {

@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adapted from tauri-bundler 2.10.0's Windows MSI template (Tauri CLI 2.12.0).
+     Tauri's generated resource components reference this WiX variable. -->
+<?define Win64 = "yes" ?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="{{product_name}}" Manufacturer="{{manufacturer}}"
+           Version="{{version}}" UpgradeCode="{{upgrade_code}}" Language="!(loc.TauriLanguage)">
+    <Package InstallerVersion="500" Compressed="yes" SummaryCodepage="!(loc.TauriCodepage)"
+             InstallScope="perUser" InstallPrivileges="limited" />
+    <Condition Message="Lap can only be installed for the current user.">NOT ALLUSERS</Condition>
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+    <Property Id="REINSTALLMODE" Value="amus" />
+    {{#if allow_downgrades}}
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowDowngrades="yes" />
+    {{else}}
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="!(loc.DowngradeErrorMessage)" />
+    {{/if}}
+
+    <!-- Resolve the user path before costing in both UI and silent installs.
+         Older machine installs may have recorded Program Files in HKCU. -->
+    <SetProperty Id="INSTALLDIR" Value="[LocalAppDataFolder]Programs\\{{product_name}}"
+                 Before="CostFinalize" Sequence="both" />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize" />
+    <Icon Id="ProductIcon" SourceFile="{{icon_path}}" />
+    <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+    {{#if homepage}}
+    <Property Id="ARPURLINFOABOUT" Value="{{homepage}}" />
+    {{/if}}
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="INSTALLDIR" Name="{{product_name}}">
+        <Component Id="Path" Guid="{{path_component_guid}}">
+          <File Id="Path" Source="{{main_binary_path}}" Checksum="yes" />
+          <RegistryValue Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}\UserInstall"
+                         Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+          <Shortcut Id="UninstallShortcut" Name="Uninstall {{product_name}}"
+                    Target="[System64Folder]msiexec.exe" Arguments="/x [ProductCode]" />
+          <RemoveFolder Id="INSTALLDIR" On="uninstall" />
+        </Component>
+        {{#each binaries as |bin|}}
+        <Component Id="{{bin.id}}" Guid="{{bin.guid}}">
+          <File Id="Bin_{{bin.id}}" Source="{{bin.path}}" KeyPath="yes" />
+        </Component>
+        {{/each}}
+        {{resources}}
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="{{product_name}}">
+          <Component Id="ApplicationShortcut" Guid="*">
+            <Shortcut Id="ApplicationStartMenuShortcut" Name="{{product_name}}" Target="[#Path]"
+                      WorkingDirectory="INSTALLDIR" Icon="ProductIcon">
+              <ShortcutProperty Key="System.AppUserModel.ID" Value="{{bundle_id}}" />
+            </Shortcut>
+            <RemoveFolder Id="ApplicationProgramsFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}\UserInstall"
+                           Name="Start Menu Shortcut" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="DesktopFolder">
+        <Component Id="ApplicationShortcutDesktop" Guid="*">
+          <Shortcut Id="ApplicationDesktopShortcut" Name="{{product_name}}" Target="[#Path]"
+                    WorkingDirectory="INSTALLDIR" Icon="ProductIcon" />
+          <RegistryValue Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}\UserInstall"
+                         Name="Desktop Shortcut" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="MainProgram" Title="{{product_name}}" Level="1" AllowAdvertise="no" Absent="disallow">
+      <ComponentRef Id="Path" />
+      <ComponentRef Id="ApplicationShortcut" />
+      <ComponentRef Id="ApplicationShortcutDesktop" />
+      {{#each binaries as |bin|}}
+      <ComponentRef Id="{{bin.id}}" />
+      {{/each}}
+      {{#each resource_file_ids as |id|}}
+      <ComponentRef Id="{{id}}" />
+      {{/each}}
+      {{#each component_group_refs as |id|}}
+      <ComponentGroupRef Id="{{id}}" />
+      {{/each}}
+    </Feature>
+
+    <!-- Read both WebView2 registrations. Run the bootstrapper as the installing user. -->
+    <Property Id="INSTALLED_WEBVIEW2_VERSION" Secure="yes">
+      <RegistrySearch Id="WebViewMachine" Root="HKLM" Win64="no" Type="raw" Name="pv"
+                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" />
+      <RegistrySearch Id="WebViewUser" Root="HKCU" Type="raw" Name="pv"
+                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" />
+    </Property>
+    <Binary Id="WebView2Setup" SourceFile="{{webview2_bootstrapper_path}}" />
+    <CustomAction Id="InstallWebView2" BinaryKey="WebView2Setup" Execute="deferred"
+                  Impersonate="yes" ExeCommand="{{webview_installer_args}} /install" Return="check" />
+
+    <!-- Preserve Tauri's updater relaunch and the interactive launch checkbox. -->
+    <Property Id="AUTOLAUNCHAPP" Secure="yes" />
+    <Property Id="LAUNCHAPPARGS" Secure="yes" />
+    <CustomAction Id="LaunchApplication" FileKey="Path" ExeCommand="[LAUNCHAPPARGS]"
+                  Impersonate="yes" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="InstallWebView2" Before="InstallFinalize">NOT (REMOVE OR INSTALLED_WEBVIEW2_VERSION)</Custom>
+      <Custom Action="LaunchApplication" After="InstallFinalize">AUTOLAUNCHAPP AND NOT Installed</Custom>
+    </InstallExecuteSequence>
+
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.LaunchApp)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <UIRef Id="WixUI_InstallDir" />
+    <UI>
+      <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
+      <!-- Use the fixed user location, including on upgrade. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="2">1</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">NOT Installed</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication">
+        WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed
+      </Publish>
+    </UI>
+  </Product>
+</Wix>

@@ -42,8 +42,10 @@ Check the community [COPR repository](https://copr.fedorainfracloud.org/coprs/be
 ### Windows 10/11 (x64 / ARM64)
 
 1. Download the latest `_x64_en-US.msi` or `_arm64_en-US.msi` installer from the [Releases page](https://github.com/julyx10/lap/releases/latest).
-2. Run the installer and complete the setup wizard.
+2. Run the installer normally. It installs Lap for your Windows account in `%LOCALAPPDATA%\Programs\Lap` without requesting administrator privileges.
 3. Launch **Lap** from the Start menu or desktop shortcut.
+
+If the installer reports a missing or outdated Microsoft Visual C++ Runtime, ask an administrator to install the version it lists. The MSI leaves older all-users installations in place. An administrator can uninstall the old copy separately.
 
 Lap's Windows installer is currently unsigned. If Microsoft SmartScreen blocks the download or installer, choose **Keep anyway** or **More info** > **Run anyway**.
 
